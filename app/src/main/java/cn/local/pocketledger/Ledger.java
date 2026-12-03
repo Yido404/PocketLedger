@@ -20,7 +20,7 @@ final class Ledger extends SQLiteOpenHelper {
     }
 
     private Ledger(Context context) {
-        super(context, "ledger.db", null, 1);
+        super(context, "ledger.db", null, 2);
         setWriteAheadLoggingEnabled(true);
     }
 
@@ -31,14 +31,18 @@ final class Ledger extends SQLiteOpenHelper {
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE entries (id INTEGER PRIMARY KEY, platform TEXT NOT NULL, cents INTEGER, "
                 + "merchant TEXT NOT NULL, trade_no TEXT NOT NULL, time INTEGER NOT NULL, "
-                + "sources INTEGER NOT NULL, state INTEGER NOT NULL)");
+                + "sources INTEGER NOT NULL, state INTEGER NOT NULL, category TEXT NOT NULL DEFAULT '')");
         db.execSQL("CREATE INDEX entry_time ON entries(platform,time)");
         db.execSQL("CREATE UNIQUE INDEX entry_order ON entries(platform,trade_no) WHERE trade_no <> ''");
         db.execSQL("CREATE TABLE signals (key TEXT PRIMARY KEY, entry_id INTEGER NOT NULL REFERENCES entries(id))");
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        throw new IllegalStateException("Unsupported schema " + oldVersion);
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE entries ADD COLUMN category TEXT NOT NULL DEFAULT ''");
+        } else {
+            throw new IllegalStateException("Unsupported schema " + oldVersion);
+        }
     }
 
     void observe(Runnable listener) { listeners.add(listener); }
@@ -51,7 +55,7 @@ final class Ledger extends SQLiteOpenHelper {
     static final class Entry {
         final long id, time;
         final Long cents;
-        final String platform, merchant, order;
+        final String platform, merchant, category, order;
         final int sources, state;
 
         Entry(Cursor c) {
@@ -63,6 +67,7 @@ final class Ledger extends SQLiteOpenHelper {
             time = c.getLong(5);
             sources = c.getInt(6);
             state = c.getInt(7);
+            category = c.getColumnCount() > 8 && !c.isNull(8) ? c.getString(8) : "";
         }
     }
 
@@ -124,6 +129,7 @@ final class Ledger extends SQLiteOpenHelper {
             values.put("platform", p.platform);
             values.put("cents", p.cents);
             values.put("merchant", p.merchant);
+            values.put("category", p.category);
             values.put("trade_no", p.order);
             values.put("time", p.time);
             values.put("sources", p.source);
@@ -136,7 +142,14 @@ final class Ledger extends SQLiteOpenHelper {
                 values.put("cents", p.cents);
                 enriched = true;
             }
-            if (match.merchant.isEmpty() && !p.merchant.isEmpty()) values.put("merchant", p.merchant);
+            if (match.merchant.isEmpty() && !p.merchant.isEmpty()) {
+                values.put("merchant", p.merchant);
+                if (match.state == PENDING) enriched = true;
+            }
+            if (match.category.isEmpty() && !p.category.isEmpty()) {
+                values.put("category", p.category);
+                if (match.state == PENDING) enriched = true;
+            }
             if (match.order.isEmpty() && !p.order.isEmpty()) values.put("trade_no", p.order);
             if (p.source == Payment.IMPORT) values.put("time", p.time);
             db.update("entries", values, "id=?", new String[]{String.valueOf(id)});
@@ -188,12 +201,17 @@ final class Ledger extends SQLiteOpenHelper {
     }
 
     boolean decide(long id, int state, Long cents, String merchant) {
+        return decide(id, state, cents, merchant, null);
+    }
+
+    boolean decide(long id, int state, Long cents, String merchant, String category) {
         Entry row = entry(id);
         if (row == null || (state == SAVED && cents == null && row.cents == null)) return false;
         ContentValues values = new ContentValues();
         values.put("state", state);
         if (cents != null) values.put("cents", cents);
         if (merchant != null) values.put("merchant", merchant);
+        if (category != null) values.put("category", category);
         if (getWritableDatabase().update("entries", values, "id=?", new String[]{String.valueOf(id)}) != 1) {
             return false;
         }

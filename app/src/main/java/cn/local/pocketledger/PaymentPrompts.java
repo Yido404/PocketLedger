@@ -49,10 +49,14 @@ final class PaymentPrompts {
         channel(context);
         PendingIntent open = PendingIntent.getActivity(context, 0, editor(context, id),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        String subtitle = row.cents == null ? "点此填写金额"
+                : !row.merchant.isEmpty() ? (row.category.isEmpty() ? row.merchant : row.category + " · " + row.merchant)
+                : !row.category.isEmpty() ? row.category + " · 要记入本月支出吗？"
+                : "要记入本月支出吗？";
         Notification.Builder builder = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(row.platform + (row.cents == null ? " · 已付款" : " · " + Payment.format(row.cents)))
-                .setContentText(row.cents == null ? "点此填写金额" : row.merchant.isEmpty() ? "要记入本月支出吗？" : row.merchant)
+                .setContentText(subtitle)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setAutoCancel(true).setOnlyAlertOnce(true).setContentIntent(open);
         builder.addAction(new Notification.Action.Builder(null, row.cents == null ? "填写金额" : "记入",
@@ -82,9 +86,13 @@ final class PaymentPrompts {
     }
 
     static void decide(Context context, long id, int state) {
+        decide(context, id, state, null);
+    }
+
+    static void decide(Context context, long id, int state, String category) {
         Ledger ledger = Ledger.get(context);
         Ledger.Entry row = ledger.entry(id);
-        if (row != null && row.state == Ledger.PENDING && ledger.decide(id, state, null, null)) {
+        if (row != null && row.state == Ledger.PENDING && ledger.decide(id, state, null, null, category)) {
             cancel(context, id);
             showFeedback(context, state, row.cents, false);
         }

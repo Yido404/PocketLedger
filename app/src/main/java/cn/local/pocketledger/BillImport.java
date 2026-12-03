@@ -58,7 +58,10 @@ final class BillImport {
             if (cents == null || time == 0) continue;
             String order = value(row, header.order).replaceFirst("^['\\x60]", "");
             if (!order.matches("[0-9]{15,40}")) order = "";
-            results.add(new Payment(header.platform, cents, value(row, header.merchant), order, time, Payment.IMPORT,
+            String merchant = value(row, header.merchant);
+            String item = value(row, header.item);
+            String category = Payment.inferCategory(merchant, type + " " + item);
+            results.add(new Payment(header.platform, cents, merchant, category, order, time, Payment.IMPORT,
                     "import:" + fingerprint + ":" + i));
         }
         if (header == null) throw new IOException("未找到支付宝或微信的个人对账表头");
@@ -66,7 +69,7 @@ final class BillImport {
     }
 
     private static final class Header {
-        final int date, direction, amount, type, status, merchant, order;
+        final int date, direction, amount, type, status, merchant, item, order;
         final String platform;
 
         Header(List<String> row, String hint) {
@@ -76,6 +79,7 @@ final class BillImport {
             type = column(row, "交易类型", "交易分类", "业务类型");
             status = column(row, "交易状态", "当前状态", "状态");
             merchant = column(row, "交易对方", "商户名称", "对方名称");
+            item = column(row, "商品", "商品说明", "商品名称");
             order = column(row, "交易单号", "交易订单号", "支付宝交易号", "微信支付单号", "交易号");
             platform = !hint.isEmpty() ? hint : column(row, "当前状态", "支付方式") >= 0 ? Payment.WECHAT
                     : column(row, "交易分类", "交易订单号", "收/付款方式") >= 0 ? Payment.ALIPAY : "";

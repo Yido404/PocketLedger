@@ -3,10 +3,12 @@ package cn.local.pocketledger;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.NotificationManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -16,13 +18,14 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -42,11 +45,14 @@ public final class MainActivity extends Activity {
     private static final DateTimeFormatter TIMESTAMP = DateTimeFormatter.ofPattern("M月d日 HH:mm").withZone(ZONE);
     private static final String[] PLATFORMS = {Payment.ALIPAY, Payment.WECHAT, Payment.OTHER};
     private static final ExecutorService IMPORTER = Executors.newSingleThreadExecutor();
-    private final Runnable ledgerChanged = this::render;
+    private final Runnable ledgerChanged = () -> render(0, false);
     private YearMonth month = YearMonth.now(ZONE);
     private Ledger ledger;
     private String page = "home";
+    private FrameLayout rootContainer;
     private ScrollView scroll;
+    private long lastDisplayedTotal = -1;
+    private int monthShiftDirection = 0;
     private boolean importing;
     private boolean dialogOpen;
 
@@ -54,8 +60,8 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
-            getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
-            getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+            getWindow().setStatusBarColor(Color.TRANSPARENT);
+            getWindow().setNavigationBarColor(Color.TRANSPARENT);
         }
         ledger = Ledger.get(this);
         PaymentPrompts.channel(this);
@@ -63,8 +69,23 @@ public final class MainActivity extends Activity {
             page = state.getString("page", "home");
             month = YearMonth.parse(state.getString("month", month.toString()));
         }
-        render();
+        rootContainer = new FrameLayout(this);
+        rootContainer.setBackgroundColor(Ui.back(this));
+        setContentView(rootContainer);
+        syncSystemBars();
+        render(0, state == null);
         if (state == null) handleIntent(getIntent());
+    }
+
+    private void syncSystemBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                int lightFlags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(Ui.isDark(this) ? 0 : lightFlags, lightFlags);
+            }
+        }
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -83,7 +104,8 @@ public final class MainActivity extends Activity {
         super.onResume();
         ledger.observe(ledgerChanged);
         BackgroundPaymentService.startIfEnabled(this);
-        render();
+        syncSystemBars();
+        render(0, false);
     }
 
     @Override protected void onPause() {
@@ -93,6 +115,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (page.equals("home")) super.onBackPressed();
+        else if (page.equals("skipped")) navigate("pending");
         else navigate("home");
     }
 
@@ -113,55 +136,121 @@ public final class MainActivity extends Activity {
 
     private int dp(int value) { return Ui.dp(this, value); }
 
+    private int pageDepth(String name) {
+        switch (name) {
+            case "pending":
+            case "settings":
+                return 1;
+            case "skipped":
+                return 2;
+            default:
+                return 0;
+        }
+    }
+
     private void render() {
-        int offset = scroll == null ? 0 : scroll.getScrollY();
-        scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Ui.BACK);
-        scroll.setFillViewport(true);
-        scroll.setClipToPadding(false);
-        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+        render(0, false);
+    }
+
+    private void render(int transitionDirection, boolean staggerEnter) {
+        rootContainer.setBackgroundColor(Ui.back(this));
+        ScrollView previous = scroll;
+        int offset = transitionDirection == 0 && previous != null ? previous.getScrollY() : 0;
+
+        ScrollView next = new ScrollView(this);
+        next.setBackgroundColor(Ui.back(this));
+        next.setFillViewport(true);
+        next.setClipToPadding(false);
+        next.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        next.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                android.graphics.Insets safe = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
             }
             return insets;
         });
+
         LinearLayout body = Ui.column(this);
-        body.setPadding(dp(22), dp(12), dp(22), dp(24));
-        scroll.addView(body);
-        setContentView(scroll);
+        body.setClipToPadding(false);
+        body.setPadding(dp(20), dp(12), dp(20), dp(28));
+        next.addView(body);
+
         switch (page) {
-            case "pending": renderPending(body, Ledger.PENDING); break;
-            case "skipped": renderPending(body, Ledger.SKIPPED); break;
-            case "settings": renderSettings(body); break;
-            default: renderHome(body); break;
+            case "pending": renderPending(body, Ledger.PENDING, staggerEnter); break;
+            case "skipped": renderPending(body, Ledger.SKIPPED, staggerEnter); break;
+            case "settings": renderSettings(body, staggerEnter); break;
+            default: renderHome(body, staggerEnter); break;
         }
-        ScrollView current = scroll;
-        current.post(() -> current.scrollTo(0, offset));
+
+        scroll = next;
+        rootContainer.addView(next, new FrameLayout.LayoutParams(-1, -1));
+        next.requestApplyInsets();
+
+        if (previous != null && transitionDirection != 0) {
+            float shift = Ui.dpF(this, 36f) * transitionDirection;
+            next.setAlpha(0f);
+            next.setTranslationX(shift);
+            next.animate()
+                    .alpha(1f)
+                    .translationX(0f)
+                    .setDuration(240)
+                    .setInterpolator(Ui.EASE_OUT)
+                    .start();
+            previous.animate()
+                    .alpha(0f)
+                    .translationX(-shift * 0.65f)
+                    .setDuration(180)
+                    .setInterpolator(Ui.EASE_IN)
+                    .withEndAction(() -> rootContainer.removeView(previous))
+                    .start();
+        } else {
+            if (previous != null) rootContainer.removeView(previous);
+            if (offset > 0) next.post(() -> next.scrollTo(0, offset));
+        }
+        monthShiftDirection = 0;
     }
 
     private void navigate(String destination) {
+        if (destination.equals(page)) return;
+        int direction = pageDepth(destination) >= pageDepth(page) ? 1 : -1;
         page = destination;
-        scroll = null;
-        render();
+        render(direction, true);
     }
 
-    private void toolbar(LinearLayout body, String title, String action, Runnable callback) {
+    private void toolbar(LinearLayout body, String title, String badgeText, String action, Runnable callback) {
         LinearLayout bar = Ui.row(this);
+        bar.setPadding(0, dp(2), 0, dp(2));
         if (!page.equals("home")) {
-            TextView back = Ui.button(this, "‹", false, () -> navigate("home"));
-            back.setTextSize(25);
-            back.setContentDescription("返回首页");
-            bar.addView(back);
+            TextView back = Ui.pillButton(this, "‹", Ui.paper(this), Ui.ink(this), Ui.line(this),
+                    () -> navigate(page.equals("skipped") ? "pending" : "home"));
+            back.setTextSize(22);
+            back.setMinWidth(dp(40));
+            back.setMinHeight(dp(40));
+            back.setPadding(dp(12), 0, dp(12), dp(2));
+            back.setContentDescription("返回");
+            LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(-2, -2);
+            backParams.setMarginEnd(dp(12));
+            bar.addView(back, backParams);
         }
-        bar.addView(Ui.text(this, title, 24, Ui.INK, true), weighted());
-        if (action != null) bar.addView(Ui.button(this, action, false, callback));
+        LinearLayout titleGroup = Ui.row(this);
+        titleGroup.addView(Ui.text(this, title, 23, Ui.ink(this), true));
+        if (badgeText != null && !badgeText.isEmpty()) {
+            TextView countChip = Ui.chip(this, badgeText, Ui.soft(this), Ui.accentText(this));
+            LinearLayout.LayoutParams chipParams = new LinearLayout.LayoutParams(-2, -2);
+            chipParams.setMarginStart(dp(8));
+            titleGroup.addView(countChip, chipParams);
+        }
+        bar.addView(titleGroup, weighted());
+        if (action != null) {
+            bar.addView(Ui.pillButton(this, action, Ui.paper(this), Ui.accentText(this), Ui.line(this), callback));
+        }
         body.addView(bar);
-        space(body, 15);
+        space(body, 14);
     }
 
-    private void renderHome(LinearLayout body) {
-        toolbar(body, "随手账本", "设置", () -> navigate("settings"));
+    private void renderHome(LinearLayout body, boolean staggerEnter) {
+        toolbar(body, "随手账本", null, "设置", () -> navigate("settings"));
         long start = month.atDay(1).atStartOfDay(ZONE).toInstant().toEpochMilli();
         long end = month.plusMonths(1).atDay(1).atStartOfDay(ZONE).toInstant().toEpochMilli();
         List<Ledger.Entry> records = ledger.entries(Ledger.SAVED, start, end);
@@ -172,195 +261,571 @@ public final class MainActivity extends Activity {
             if (Payment.ALIPAY.equals(entry.platform)) alipay += entry.cents;
             if (Payment.WECHAT.equals(entry.platform)) wechat += entry.cents;
         }
+        long other = total - alipay - wechat;
 
-        LinearLayout summary = card(Ui.GREEN, 21);
-        LinearLayout months = Ui.row(this);
-        TextView period = Ui.text(this, month.getYear() + " 年 " + month.getMonthValue() + " 月", 14, 0xffe4eee6, true);
-        months.addView(period, weighted());
-        months.addView(monthButton("‹", "上个月", -1));
-        months.addView(monthButton("›", "下个月", 1));
-        summary.addView(months);
-        summary.addView(Ui.text(this, month.equals(YearMonth.now(ZONE)) ? "本月支出" : "当月支出", 14, 0xffd5e9dd, false));
-        TextView amount = Ui.text(this, Payment.format(total), 40, Ui.PAPER, true);
+        int heroText = Ui.onPrimary(this);
+        int heroSub = 0xffcbe2d5;
+        LinearLayout summary = Ui.column(this);
+        summary.setBackground(Ui.gradientBg(this, Ui.greenLight(this), Ui.greenDark(this),
+                Ui.isDark(this) ? 0x2effffff : 0x26ffffff, 24));
+        summary.setElevation(Ui.dpF(this, 8f));
+        summary.setPadding(dp(20), dp(18), dp(20), dp(20));
+
+        LinearLayout topBar = Ui.row(this);
+        LinearLayout monthPill = Ui.row(this);
+        monthPill.setBackground(Ui.bg(this, 0x22ffffff, 16));
+        monthPill.setPadding(dp(4), dp(2), dp(4), dp(2));
+        monthPill.addView(monthButton("‹", "上个月", -1));
+        TextView period = Ui.text(this, month.getYear() + " 年 " + month.getMonthValue() + " 月", 13.5f, heroText, true);
+        period.setPadding(dp(6), 0, dp(6), 0);
+        monthPill.addView(period);
+        monthPill.addView(monthButton("›", "下个月", 1));
+        topBar.addView(monthPill);
+        topBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        TextView countTag = Ui.chip(this, records.size() + " 笔", 0x1effffff, 0xffe4f0e8);
+        topBar.addView(countTag);
+        summary.addView(topBar);
+
+        space(summary, 14);
+        summary.addView(Ui.text(this, month.equals(YearMonth.now(ZONE)) ? "本月支出" : "当月支出", 13, heroSub, false));
+        TextView amount = Ui.monoText(this, Payment.format(total), 38, heroText, true);
         amount.setLetterSpacing(-0.025f);
+        amount.setPadding(0, dp(2), 0, 0);
+        if (lastDisplayedTotal >= 0 && lastDisplayedTotal != total && monthShiftDirection != 0) {
+            Ui.animateMoney(amount, lastDisplayedTotal, total);
+        }
+        lastDisplayedTotal = total;
         summary.addView(amount);
-        space(summary, 16);
+
+        if (total > 0) {
+            space(summary, 14);
+            summary.addView(proportionBar(total, alipay, wechat, other));
+        }
+
+        space(summary, 14);
+        View heroDivider = new View(this);
+        heroDivider.setBackgroundColor(0x20ffffff);
+        summary.addView(heroDivider, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+        space(summary, 14);
+
         LinearLayout breakdown = Ui.row(this);
-        breakdown.addView(platformTotal(Payment.ALIPAY, alipay), weighted());
-        breakdown.addView(platformTotal(Payment.WECHAT, wechat), weighted());
-        if (total != alipay + wechat) breakdown.addView(platformTotal("其他", total - alipay - wechat), weighted());
+        breakdown.addView(platformTotal(Payment.ALIPAY, 0xff7cc0ff, alipay), weighted());
+        breakdown.addView(platformTotal(Payment.WECHAT, 0xff62e6a8, wechat), weighted());
+        if (other > 0) breakdown.addView(platformTotal("其他", 0xffd2ddd6, other), weighted());
         summary.addView(breakdown);
         body.addView(summary);
+        if (staggerEnter) Ui.animateEnter(summary, 0, 12f);
         space(body, 12);
 
         int pending = ledger.countPending();
-        LinearLayout inbox = card(Ui.PAPER, 12);
+        LinearLayout inbox = card(14);
+        inbox.setBackground(Ui.ripple(this, Ui.outlinedBg(this, Ui.paper(this), Ui.line(this), 1, 20), 20));
+        Ui.setupButtonBehavior(inbox, () -> navigate("pending"));
         LinearLayout inboxRow = Ui.row(this);
-        inboxRow.addView(Ui.text(this, "待确认", 16, Ui.INK, true), weighted());
-        inboxRow.addView(Ui.button(this, pending > 0 ? pending + " 笔待处理  ›" : "查看  ›", false,
-                () -> navigate("pending")));
+        LinearLayout inboxCopy = Ui.column(this);
+        inboxCopy.addView(Ui.text(this, "待确认", 15.5f, Ui.ink(this), true));
+        TextView inboxSub = Ui.text(this, pending > 0 ? "有新识别的付款等你核对" : "所有付款都已处理完毕",
+                12, Ui.muted(this), false);
+        inboxSub.setPadding(0, dp(2), 0, 0);
+        inboxCopy.addView(inboxSub);
+        inboxRow.addView(inboxCopy, weighted());
+        TextView inboxBadge = pending > 0
+                ? Ui.chip(this, pending + " 笔  ›", Ui.green(this), Ui.onPrimary(this))
+                : Ui.chip(this, "查看  ›", Ui.soft(this), Ui.accentText(this));
+        inboxBadge.setPadding(dp(12), dp(6), dp(12), dp(6));
+        inboxRow.addView(inboxBadge);
         inbox.addView(inboxRow);
         body.addView(inbox);
+        if (staggerEnter) Ui.animateEnter(inbox, 35, 12f);
+
         if (!screenEnabled()) {
-            space(body, 8);
-            body.addView(Ui.button(this, "付款页面识别已关闭  ·  去开启  ›", false,
-                    () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))));
+            space(body, 10);
+            LinearLayout banner = Ui.row(this);
+            banner.setBackground(Ui.ripple(this, Ui.outlinedBg(this, Ui.warnBg(this), Ui.warnBorder(this), 1, 16), 16));
+            banner.setPadding(dp(16), dp(12), dp(14), dp(12));
+            Ui.setupButtonBehavior(banner, () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+            TextView warnCopy = Ui.text(this, "付款页面识别已关闭，无法自动弹出记账卡片", 13, Ui.warnInk(this), false);
+            banner.addView(warnCopy, weighted());
+            TextView warnAction = Ui.text(this, "去开启 ›", 13, Ui.warnInk(this), true);
+            warnAction.setPadding(dp(8), 0, 0, 0);
+            banner.addView(warnAction);
+            body.addView(banner);
         }
 
-        space(body, 13);
+        space(body, 18);
         LinearLayout header = Ui.row(this);
-        header.addView(Ui.text(this, "交易明细", 18, Ui.INK, true), weighted());
+        header.addView(Ui.text(this, "交易明细", 17.5f, Ui.ink(this), true), weighted());
         header.addView(Ui.button(this, "＋ 补记", true, () -> edit(null)));
         body.addView(header);
-        space(body, 8);
-        renderRows(body, records, "这个月还没有记入的支出");
+        space(body, 10);
+
+        LinearLayout listCard = renderRows(body, records, "这个月还没有记入的支出", staggerEnter);
+        if (monthShiftDirection != 0) {
+            listCard.setAlpha(0f);
+            listCard.setTranslationX(Ui.dpF(this, 18f) * monthShiftDirection);
+            listCard.animate().alpha(1f).translationX(0f).setDuration(220).setInterpolator(Ui.EASE_OUT).start();
+        }
+    }
+
+    private LinearLayout proportionBar(long total, long alipay, long wechat, long other) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBackground(Ui.bg(this, 0x24ffffff, 4));
+        bar.setPadding(dp(2), dp(2), dp(2), dp(2));
+        bar.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(8)));
+        addProportionSegment(bar, alipay, total, 0xff7cc0ff, wechat > 0 || other > 0);
+        addProportionSegment(bar, wechat, total, 0xff62e6a8, other > 0);
+        addProportionSegment(bar, other, total, 0xffd2ddd6, false);
+        return bar;
+    }
+
+    private void addProportionSegment(LinearLayout bar, long part, long total, int color, boolean hasRightNeighbor) {
+        if (part <= 0) return;
+        View segment = new View(this);
+        segment.setBackground(Ui.bg(this, color, 3));
+        float weight = Math.max(0.03f, (float) part / total);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -1, weight);
+        if (hasRightNeighbor) params.setMarginEnd(dp(3));
+        bar.addView(segment, params);
     }
 
     private TextView monthButton(String label, String description, int change) {
-        TextView button = Ui.button(this, label, false, () -> {
-            month = month.plusMonths(change);
-            render();
-        });
-        button.setTextColor(Ui.PAPER);
-        button.setTextSize(25);
-        button.setMinWidth(dp(44));
+        TextView button = Ui.text(this, label, 20, Ui.onPrimary(this), true);
+        button.setGravity(Gravity.CENTER);
+        button.setMinWidth(dp(34));
+        button.setMinHeight(dp(34));
+        button.setBackground(Ui.ripple(this, Ui.bg(this, Color.TRANSPARENT, 14), 14));
         button.setContentDescription(description);
+        Ui.setupButtonBehavior(button, () -> {
+            monthShiftDirection = change;
+            month = month.plusMonths(change);
+            render(0, false);
+        });
         return button;
     }
 
-    private LinearLayout platformTotal(String platform, long cents) {
+    private LinearLayout platformTotal(String platform, int dotColor, long cents) {
         LinearLayout block = Ui.column(this);
-        block.addView(Ui.text(this, platform, 12, 0xffd5e9dd, false));
-        block.addView(Ui.text(this, Payment.format(cents), 16, Ui.PAPER, true));
+        LinearLayout labelRow = Ui.row(this);
+        View dot = new View(this);
+        dot.setBackground(Ui.bg(this, dotColor, 4));
+        LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(7), dp(7));
+        dotParams.setMarginEnd(dp(6));
+        labelRow.addView(dot, dotParams);
+        labelRow.addView(Ui.text(this, platform, 12, 0xffcde2d6, false));
+        block.addView(labelRow);
+        TextView value = Ui.monoText(this, Payment.format(cents), 15.5f, Ui.onPrimary(this), true);
+        value.setPadding(0, dp(3), 0, 0);
+        block.addView(value);
         return block;
     }
 
-    private void renderPending(LinearLayout body, int state) {
+    private void renderPending(LinearLayout body, int state, boolean staggerEnter) {
         boolean pending = state == Ledger.PENDING;
-        toolbar(body, pending ? "待确认" : "已跳过", pending ? "已跳过" : null, () -> navigate("skipped"));
-        renderRows(body, ledger.entries(state, Long.MIN_VALUE, Long.MAX_VALUE),
-                pending ? "没有待确认的付款" : "没有已跳过的付款");
+        List<Ledger.Entry> entries = ledger.entries(state, Long.MIN_VALUE, Long.MAX_VALUE);
+        String badge = entries.isEmpty() ? null : entries.size() + " 笔";
+        toolbar(body, pending ? "待确认" : "已跳过", badge,
+                pending ? "已跳过" : null, () -> navigate("skipped"));
+        renderRows(body, entries, pending ? "没有待确认的付款" : "没有已跳过的付款", staggerEnter);
     }
 
-    private void renderRows(LinearLayout body, List<Ledger.Entry> entries, String empty) {
-        LinearLayout list = card(Ui.PAPER, 12);
+    private LinearLayout renderRows(LinearLayout body, List<Ledger.Entry> entries, String empty, boolean staggerEnter) {
+        LinearLayout list = card(8);
         if (entries.isEmpty()) {
-            TextView hint = Ui.text(this, empty, 15, Ui.MUTED, false);
+            LinearLayout emptyBox = Ui.column(this);
+            emptyBox.setGravity(Gravity.CENTER);
+            emptyBox.setPadding(dp(16), dp(36), dp(16), dp(36));
+            TextView icon = Ui.text(this, "账", 18, Ui.accentText(this), true);
+            icon.setGravity(Gravity.CENTER);
+            icon.setBackground(Ui.bg(this, Ui.soft(this), 22));
+            emptyBox.addView(icon, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            space(emptyBox, 10);
+            TextView hint = Ui.text(this, empty, 14.5f, Ui.muted(this), false);
             hint.setGravity(Gravity.CENTER);
-            hint.setMinHeight(dp(88));
-            list.addView(hint);
+            emptyBox.addView(hint);
+            list.addView(emptyBox);
         }
+        int index = 0;
         for (Ledger.Entry entry : entries) {
             if (list.getChildCount() > 0) {
-                View divider = new View(this);
-                divider.setBackgroundColor(Ui.LINE);
-                list.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+                View divider = Ui.divider(this);
+                LinearLayout.LayoutParams divParams = (LinearLayout.LayoutParams) divider.getLayoutParams();
+                divParams.setMarginStart(dp(58));
+                divParams.setMarginEnd(dp(10));
+                list.addView(divider, divParams);
             }
             LinearLayout line = Ui.row(this);
-            line.setMinimumHeight(dp(64));
-            line.setPadding(dp(4), dp(6), dp(4), dp(6));
+            line.setMinimumHeight(dp(66));
+            line.setPadding(dp(10), dp(10), dp(10), dp(10));
+            line.setBackground(Ui.ripple(this, Ui.bg(this, Color.TRANSPARENT, 14), 14));
+
+            TextView badge = Ui.platformBadge(this, entry.platform, 38);
+            LinearLayout.LayoutParams badgeParams = (LinearLayout.LayoutParams) badge.getLayoutParams();
+            badgeParams.setMarginEnd(dp(12));
+            line.addView(badge);
+
             LinearLayout words = Ui.column(this);
-            TextView name = Ui.text(this, entry.merchant.isEmpty() ? entry.platform : entry.merchant, 16, Ui.INK, true);
+            LinearLayout titleLine = Ui.row(this);
+            String titleText = !entry.merchant.isEmpty() ? entry.merchant
+                    : !entry.category.isEmpty() ? entry.category + "支出"
+                    : entry.platform + "付款";
+            TextView name = Ui.text(this, titleText, 15.5f, Ui.ink(this), true);
             name.setMaxLines(1);
             name.setEllipsize(TextUtils.TruncateAt.END);
-            words.addView(name);
-            words.addView(Ui.text(this, entry.platform + " · " + TIMESTAMP.format(Instant.ofEpochMilli(entry.time)),
-                    12, Ui.MUTED, false));
+            LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(0, -2, 1);
+            titleLine.addView(name, nameParams);
+            if (!entry.category.isEmpty()) {
+                TextView catTag = Ui.chip(this, entry.category, Ui.soft(this), Ui.accentText(this));
+                catTag.setTextSize(11);
+                catTag.setPadding(dp(7), dp(2), dp(7), dp(2));
+                LinearLayout.LayoutParams catParams = new LinearLayout.LayoutParams(-2, -2);
+                catParams.setMarginStart(dp(6));
+                titleLine.addView(catTag, catParams);
+            }
+            words.addView(titleLine);
+            TextView meta = Ui.text(this, entry.platform + " · " + TIMESTAMP.format(Instant.ofEpochMilli(entry.time)),
+                    12, Ui.muted(this), false);
+            meta.setPadding(0, dp(3), 0, 0);
+            words.addView(meta);
             line.addView(words, weighted());
-            TextView amount = Ui.text(this, entry.cents == null ? "待填金额" : Payment.format(entry.cents),
-                    16, Ui.GREEN, true);
-            amount.setPadding(dp(8), 0, 0, 0);
-            line.addView(amount);
+
+            if (entry.cents == null) {
+                TextView missing = Ui.chip(this, "待填金额", Ui.warnBg(this), Ui.warnInk(this));
+                LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+                p.setMarginStart(dp(8));
+                line.addView(missing, p);
+            } else {
+                int amountColor = entry.state == Ledger.SKIPPED ? Ui.muted(this)
+                        : entry.state == Ledger.PENDING ? Ui.accentText(this) : Ui.ink(this);
+                TextView amount = Ui.monoText(this, Payment.format(entry.cents), 16, amountColor, true);
+                amount.setPadding(dp(10), 0, 0, 0);
+                line.addView(amount);
+            }
+
             line.setFocusable(true);
+            Ui.attachPressFeedback(line, 0.985f);
             line.setOnClickListener(v -> {
                 if (entry.state == Ledger.PENDING) confirm(entry);
                 else edit(entry);
             });
             list.addView(line);
+            if (staggerEnter && index < 8) {
+                Ui.animateEnter(line, 40 + index * 22, 10f);
+            }
+            index++;
         }
         body.addView(list);
+        return list;
     }
 
     private void confirm(Ledger.Entry row) {
         if (dialogOpen) return;
-        String detail = row.cents == null ? "付款成功，填写金额后即可记入。" : Payment.format(row.cents);
-        if (!row.merchant.isEmpty()) detail += "\n" + row.merchant;
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(row.platform + "付款")
-                .setMessage(detail)
-                .setPositiveButton(row.cents == null ? "填写金额" : "记入", (d, which) -> {
-                    if (row.cents == null) {
-                        d.dismiss();
-                        getWindow().getDecorView().post(() -> edit(row));
-                    } else PaymentPrompts.decide(this, row.id, Ledger.SAVED);
-                })
-                .setNeutralButton("改金额", row.cents == null ? null : (d, which) -> {
-                    d.dismiss();
-                    getWindow().getDecorView().post(() -> edit(row));
-                })
-                .setNegativeButton("跳过", (d, which) -> PaymentPrompts.decide(this, row.id, Ledger.SKIPPED))
-                .create();
-        if (row.cents == null) dialog.setButton(AlertDialog.BUTTON_NEUTRAL, "稍后",
-                (d, which) -> PaymentPrompts.showFeedback(this, Ledger.PENDING, null, false));
-        showDialog(dialog);
+        Dialog dialog = createSheetDialog();
+        LinearLayout box = dialogContainer();
+
+        LinearLayout header = Ui.row(this);
+        TextView badge = Ui.platformBadge(this, row.platform, 28);
+        LinearLayout.LayoutParams bp = (LinearLayout.LayoutParams) badge.getLayoutParams();
+        bp.setMarginEnd(dp(10));
+        header.addView(badge);
+        header.addView(Ui.text(this, row.platform + "付款", 17, Ui.ink(this), true), weighted());
+        box.addView(header);
+
+        space(box, 14);
+        if (row.cents == null) {
+            box.addView(Ui.text(this, "已识别到付款成功", 20, Ui.ink(this), true));
+            space(box, 4);
+            box.addView(Ui.text(this, row.merchant.isEmpty() ? "填写金额后即可记入本月账本。"
+                    : "付给：" + row.merchant + " · 填写金额后即可记入。", 14, Ui.muted(this), false));
+        } else {
+            TextView amt = Ui.monoText(this, Payment.format(row.cents), 34, Ui.ink(this), true);
+            amt.setLetterSpacing(-0.02f);
+            box.addView(amt);
+            space(box, 4);
+            box.addView(Ui.text(this, row.merchant.isEmpty() ? "未识别收款方（点「修改」可补充）" : "付给：" + row.merchant,
+                    14, Ui.muted(this), false));
+        }
+        space(box, 6);
+        box.addView(Ui.text(this, TIMESTAMP.format(Instant.ofEpochMilli(row.time)), 12.5f, Ui.mutedLight(this), false));
+
+        final String[] selectedCategory = {row.category};
+        space(box, 14);
+        box.addView(Ui.text(this, "消费类型", 12.5f, Ui.muted(this), true));
+        space(box, 6);
+        box.addView(categoryGrid(selectedCategory));
+
+        space(box, 16);
+        box.addView(Ui.divider(this));
+        space(box, 12);
+
+        LinearLayout actions = Ui.row(this);
+        actions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        actions.addView(Ui.button(this, "跳过", false, () -> {
+            PaymentPrompts.decide(this, row.id, Ledger.SKIPPED);
+            dialog.dismiss();
+        }));
+        if (row.cents == null) {
+            actions.addView(Ui.button(this, "稍后", false, () -> {
+                PaymentPrompts.showFeedback(this, Ledger.PENDING, null, false);
+                dialog.dismiss();
+            }));
+        } else {
+            actions.addView(Ui.button(this, "修改", false, () -> {
+                dialog.dismiss();
+                getWindow().getDecorView().post(() -> edit(row));
+            }));
+        }
+        TextView primary = Ui.button(this, row.cents == null ? "填写金额" : "记入", true, () -> {
+            if (row.cents == null) {
+                dialog.dismiss();
+                getWindow().getDecorView().post(() -> edit(row));
+            } else {
+                PaymentPrompts.decide(this, row.id, Ledger.SAVED, selectedCategory[0]);
+                dialog.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(-2, -2);
+        pp.setMarginStart(dp(6));
+        actions.addView(primary, pp);
+        box.addView(actions);
+
+        dialog.setContentView(box);
+        showAnimatedDialog(dialog, box);
     }
 
     private void edit(Ledger.Entry row) {
         if (dialogOpen) return;
-        LinearLayout fields = Ui.column(this);
-        fields.setPadding(dp(24), dp(8), dp(24), dp(2));
-        fields.addView(Ui.text(this, "金额（元）", 13, Ui.MUTED, true));
+        Dialog dialog = createSheetDialog();
+        LinearLayout box = dialogContainer();
+
+        LinearLayout header = Ui.row(this);
+        if (row != null) {
+            TextView badge = Ui.platformBadge(this, row.platform, 28);
+            LinearLayout.LayoutParams bp = (LinearLayout.LayoutParams) badge.getLayoutParams();
+            bp.setMarginEnd(dp(10));
+            header.addView(badge);
+        }
+        header.addView(Ui.text(this, row == null ? "补记一笔" : row.platform, 18, Ui.ink(this), true), weighted());
+        box.addView(header);
+        space(box, 14);
+
+        box.addView(Ui.text(this, "金额（元）", 12.5f, Ui.muted(this), true));
+        space(box, 6);
+        LinearLayout amountWrap = Ui.row(this);
+        amountWrap.setBackground(Ui.outlinedBg(this, Ui.fieldBg(this), Ui.line(this), 1, 14));
+        amountWrap.setPadding(dp(14), dp(4), dp(14), dp(4));
+        TextView yen = Ui.monoText(this, "¥", 22, Ui.accentText(this), true);
+        yen.setPadding(0, 0, dp(6), 0);
+        amountWrap.addView(yen);
+
         EditText amount = new EditText(this);
+        amount.setBackground(null);
         amount.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         amount.setFilters(new InputFilter[]{new InputFilter.LengthFilter(12)});
         amount.setHint("0.00");
+        amount.setHintTextColor(Ui.mutedLight(this));
+        amount.setTextColor(Ui.ink(this));
+        amount.setTextSize(24);
+        amount.setFontFeatureSettings("tnum");
         amount.setSingleLine();
-        if (row != null && row.cents != null) amount.setText(Payment.decimal(row.cents));
-        fields.addView(amount);
-        space(fields, 8);
+        amount.setPadding(0, dp(8), 0, dp(8));
+        if (row != null && row.cents != null) {
+            String value = Payment.decimal(row.cents);
+            amount.setText(value);
+            amount.setSelection(value.length());
+        }
+        amountWrap.addView(amount, weighted());
+        box.addView(amountWrap);
+
+        TextView errorLabel = Ui.text(this, "", 12, Ui.errorInk(this), false);
+        errorLabel.setPadding(dp(4), dp(4), 0, 0);
+        errorLabel.setVisibility(View.GONE);
+        box.addView(errorLabel);
+
+        space(box, 12);
+        box.addView(Ui.text(this, "付给谁 / 商户备注", 12.5f, Ui.muted(this), true));
+        space(box, 6);
         EditText merchant = new EditText(this);
-        merchant.setHint("商户或备注（可选）");
+        merchant.setBackground(Ui.outlinedBg(this, Ui.fieldBg(this), Ui.line(this), 1, 14));
+        merchant.setPadding(dp(14), dp(12), dp(14), dp(12));
+        merchant.setHint("例如：瑞幸咖啡、美团外卖、张三");
+        merchant.setHintTextColor(Ui.mutedLight(this));
+        merchant.setTextColor(Ui.ink(this));
+        merchant.setTextSize(15);
         merchant.setSingleLine();
         merchant.setFilters(new InputFilter[]{new InputFilter.LengthFilter(80)});
         if (row != null) merchant.setText(row.merchant);
-        fields.addView(merchant);
-        Spinner platform = new Spinner(this);
+        box.addView(merchant);
+
+        final String[] selectedCategory = {row != null ? row.category : ""};
+        space(box, 12);
+        box.addView(Ui.text(this, "消费类型", 12.5f, Ui.muted(this), true));
+        space(box, 6);
+        box.addView(categoryGrid(selectedCategory));
+
+        final int[] selectedPlatform = {2};
         if (row == null) {
-            ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, PLATFORMS);
-            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-            platform.setAdapter(adapter);
-            platform.setSelection(2);
-            space(fields, 7);
-            fields.addView(platform, new LinearLayout.LayoutParams(-1, dp(48)));
+            space(box, 12);
+            box.addView(Ui.text(this, "付款方式", 12.5f, Ui.muted(this), true));
+            space(box, 6);
+            LinearLayout platformRow = Ui.row(this);
+            TextView[] pills = new TextView[PLATFORMS.length];
+            Runnable refreshPills = () -> {
+                for (int i = 0; i < PLATFORMS.length; i++) {
+                    boolean active = i == selectedPlatform[0];
+                    pills[i].setTextColor(active ? Ui.onPrimary(this) : Ui.muted(this));
+                    pills[i].setBackground(Ui.outlinedBg(this,
+                            active ? Ui.green(this) : Ui.fieldBg(this),
+                            active ? Ui.green(this) : Ui.line(this), 1, 12));
+                }
+            };
+            for (int i = 0; i < PLATFORMS.length; i++) {
+                final int idx = i;
+                TextView pill = Ui.text(this, PLATFORMS[i], 13.5f, Ui.muted(this), true);
+                pill.setGravity(Gravity.CENTER);
+                pill.setMinHeight(dp(40));
+                Ui.setupButtonBehavior(pill, () -> {
+                    selectedPlatform[0] = idx;
+                    refreshPills.run();
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+                if (i < PLATFORMS.length - 1) lp.setMarginEnd(dp(8));
+                pills[i] = pill;
+                platformRow.addView(pill, lp);
+            }
+            refreshPills.run();
+            box.addView(platformRow);
         }
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                .setTitle(row == null ? "补记一笔" : row.platform)
-                .setView(fields).setPositiveButton(row != null && row.state == Ledger.SAVED ? "保存" : "记入", null)
-                .setNegativeButton("取消", null);
-        if (row != null && row.state == Ledger.SAVED) builder.setNeutralButton("撤回到待确认", (d, which) -> {
-            ledger.decide(row.id, Ledger.PENDING, null, null);
-        });
-        AlertDialog dialog = builder.create();
-        showDialog(dialog);
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+
+        space(box, 18);
+        box.addView(Ui.divider(this));
+        space(box, 12);
+
+        LinearLayout actions = Ui.row(this);
+        if (row != null && row.state == Ledger.SAVED) {
+            TextView revert = Ui.button(this, "撤回待确认", false, () -> {
+                ledger.decide(row.id, Ledger.PENDING, null, null);
+                dialog.dismiss();
+            });
+            revert.setTextColor(Ui.muted(this));
+            actions.addView(revert);
+        }
+        actions.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        actions.addView(Ui.button(this, "取消", false, dialog::dismiss));
+        TextView confirmBtn = Ui.button(this, row != null && row.state == Ledger.SAVED ? "保存" : "记入", true, () -> {
             Long cents = Payment.money(amount.getText().toString());
             if (cents == null) {
-                amount.setError("请输入大于 0 的金额，最多两位小数");
+                errorLabel.setText("请输入大于 0 的金额，最多两位小数");
+                errorLabel.setVisibility(View.VISIBLE);
+                amountWrap.animate().translationX(dp(6)).setDuration(55).withEndAction(() ->
+                        amountWrap.animate().translationX(-dp(6)).setDuration(55).withEndAction(() ->
+                                amountWrap.animate().translationX(0).setDuration(55).start()).start()).start();
                 return;
             }
             String description = merchant.getText().toString().trim();
+            String category = selectedCategory[0];
+            if (category.isEmpty() && !description.isEmpty()) {
+                category = Payment.inferCategory(description, "");
+            }
             if (row == null) {
-                ledger.receive(new Payment(PLATFORMS[platform.getSelectedItemPosition()], cents, description, "",
+                ledger.receive(new Payment(PLATFORMS[selectedPlatform[0]], cents, description, category, "",
                         System.currentTimeMillis(), Payment.MANUAL, ""));
                 month = YearMonth.now(ZONE);
                 ledger.changed();
-            } else if (ledger.decide(row.id, Ledger.SAVED, cents, description)) {
+            } else if (ledger.decide(row.id, Ledger.SAVED, cents, description, category)) {
                 PaymentPrompts.cancel(this, row.id);
                 if (row.state != Ledger.SAVED) PaymentPrompts.showFeedback(this, Ledger.SAVED, cents, false);
             }
             dialog.dismiss();
         });
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, -2);
+        cp.setMarginStart(dp(6));
+        actions.addView(confirmBtn, cp);
+        box.addView(actions);
+
+        dialog.setContentView(box);
+        showAnimatedDialog(dialog, box);
         amount.requestFocus();
-        if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+    }
+
+    private LinearLayout categoryGrid(String[] selectedCategory) {
+        LinearLayout grid = Ui.column(this);
+        TextView[] pills = new TextView[Payment.CATEGORIES.length];
+        Runnable refresh = () -> {
+            for (int i = 0; i < Payment.CATEGORIES.length; i++) {
+                boolean active = Payment.CATEGORIES[i].equals(selectedCategory[0]);
+                pills[i].setTextColor(active ? Ui.onPrimary(this) : Ui.muted(this));
+                pills[i].setBackground(Ui.outlinedBg(this,
+                        active ? Ui.green(this) : Ui.fieldBg(this),
+                        active ? Ui.green(this) : Ui.line(this), 1, 10));
+            }
+        };
+        int columns = 5;
+        for (int start = 0; start < Payment.CATEGORIES.length; start += columns) {
+            LinearLayout row = Ui.row(this);
+            if (start > 0) {
+                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+                rp.topMargin = dp(6);
+                row.setLayoutParams(rp);
+            }
+            for (int c = 0; c < columns; c++) {
+                int idx = start + c;
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+                if (c < columns - 1) lp.setMarginEnd(dp(6));
+                if (idx < Payment.CATEGORIES.length) {
+                    final String cat = Payment.CATEGORIES[idx];
+                    TextView pill = Ui.text(this, cat, 12.5f, Ui.muted(this), true);
+                    pill.setGravity(Gravity.CENTER);
+                    pill.setMinHeight(dp(34));
+                    Ui.setupButtonBehavior(pill, () -> {
+                        selectedCategory[0] = cat.equals(selectedCategory[0]) ? "" : cat;
+                        refresh.run();
+                    });
+                    pills[idx] = pill;
+                    row.addView(pill, lp);
+                } else {
+                    row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+                }
+            }
+            grid.addView(row);
+        }
+        refresh.run();
+        return grid;
+    }
+
+    private Dialog createSheetDialog() {
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        return dialog;
+    }
+
+    private LinearLayout dialogContainer() {
+        LinearLayout box = Ui.column(this);
+        box.setBackground(Ui.outlinedBg(this, Ui.paper(this), Ui.line(this), 1, 24));
+        box.setElevation(Ui.dpF(this, 12f));
+        box.setPadding(dp(22), dp(20), dp(22), dp(16));
+        return box;
+    }
+
+    private void showAnimatedDialog(Dialog dialog, View content) {
+        dialogOpen = true;
+        dialog.setOnDismissListener(d -> dialogOpen = false);
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(36), dp(420)), -2);
+        }
+        content.setAlpha(0f);
+        content.setScaleX(0.94f);
+        content.setScaleY(0.94f);
+        content.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(200)
+                .setInterpolator(Ui.EASE_SPRING)
+                .start();
     }
 
     private void showDialog(AlertDialog dialog) {
@@ -369,45 +834,63 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
 
-    private void renderSettings(LinearLayout body) {
-        toolbar(body, "设置", null, null);
-        LinearLayout settings = card(Ui.PAPER, 15);
+    private void renderSettings(LinearLayout body, boolean staggerEnter) {
+        toolbar(body, "设置", null, null, null);
+
+        sectionLabel(body, "识别与权限");
+        LinearLayout settings = card(16);
         boolean backgroundEnabled = BackgroundPaymentService.enabled(this);
         setting(settings, "后台保持运行", "开启后显示常驻通知，手机重启后恢复后台服务。",
-                backgroundEnabled ? "关闭" : "开启", () -> {
+                backgroundEnabled ? "● 运行中" : "开启", backgroundEnabled, () -> {
                     if (!BackgroundPaymentService.setEnabled(this, !backgroundEnabled)) {
                         Toast.makeText(this, "后台服务暂未启动，请重新打开账本重试", Toast.LENGTH_LONG).show();
                     }
-                    render();
+                    render(0, false);
                 });
         setting(settings, "付款页面识别", "读取支付宝和微信付款结果页上可访问的文字，并弹出记账框。",
-                screenEnabled() ? "已开启" : "去开启", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                screenEnabled() ? "● 已开启" : "去开启", screenEnabled(),
+                () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         setting(settings, "付款通知识别", "从支付宝和微信的系统通知中识别付款。",
-                listenerEnabled() ? "已开启" : "去开启", () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+                listenerEnabled() ? "● 已开启" : "去开启", listenerEnabled(),
+                () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+        boolean notifOn = PaymentPrompts.notificationsEnabled(this);
         setting(settings, "账本提醒", "付款弹框无法显示时，在通知栏留下提醒。",
-                PaymentPrompts.notificationsEnabled(this) ? "已开启" : "去开启", this::enableNotifications);
+                notifOn ? "● 已开启" : "去开启", notifOn, this::enableNotifications);
         if (Build.VERSION.SDK_INT >= 34) {
+            boolean ocrOn = PaymentOcr.autoEnabled(this);
             setting(settings, "微信画面识别", "本机识别微信收银台里的付款成功画面。",
-                    PaymentOcr.autoEnabled(this) ? "已开启" : "开启", this::toggleWechatOcr);
+                    ocrOn ? "● 已开启" : "开启", ocrOn, this::toggleWechatOcr);
         }
         if (Build.VERSION.SDK_INT >= 35) {
+            boolean usageOn = WechatCheckout.hasUsageAccess(this);
             setting(settings, "微信收银台检测", "用系统的使用情况权限识别微信收银台何时打开。",
-                    WechatCheckout.hasUsageAccess(this) ? "已授权" : "去授权", this::requestCheckoutAccess);
+                    usageOn ? "● 已授权" : "去授权", usageOn, this::requestCheckoutAccess);
         }
         body.addView(settings);
-        space(body, 14);
-        LinearLayout tools = card(Ui.PAPER, 15);
-        setting(tools, "导入个人账单", "选择解压后的支付宝 CSV 或微信 XLSX。新增支出进入待确认。",
+        if (staggerEnter) Ui.animateEnter(settings, 0, 12f);
+
+        space(body, 18);
+        sectionLabel(body, "工具与数据");
+        LinearLayout tools = card(16);
+        toolSetting(tools, "导入个人账单", "选择解压后的支付宝 CSV 或微信 XLSX。新增支出进入待确认。",
                 importing ? "导入中…" : "选择文件", this::selectBill);
-        setting(tools, "补识别微信付款", "打开刚才那笔微信账单详情，把漏掉的付款加入待确认。",
+        toolSetting(tools, "补识别微信付款", "打开刚才那笔微信账单详情，把漏掉的付款加入待确认。",
                 "去微信", this::recoverWechat);
-        setting(tools, "查看提示示例", "用一笔示例付款体验确认流程。",
+        toolSetting(tools, "查看提示示例", "用一笔示例付款体验确认流程。",
                 "预览", this::preview);
         body.addView(tools);
-        space(body, 12);
-        TextView privateNote = Ui.text(this, "账本数据只保存在这台手机。", 13, Ui.MUTED, false);
-        privateNote.setPadding(dp(4), 0, 0, 0);
+        if (staggerEnter) Ui.animateEnter(tools, 45, 12f);
+
+        space(body, 14);
+        TextView privateNote = Ui.text(this, "账本数据只保存在这台手机，不上传任何服务器。", 12.5f, Ui.mutedLight(this), false);
+        privateNote.setGravity(Gravity.CENTER);
         body.addView(privateNote);
+    }
+
+    private void sectionLabel(LinearLayout body, String title) {
+        TextView label = Ui.text(this, title, 12.5f, Ui.mutedLight(this), true);
+        label.setPadding(dp(6), 0, 0, dp(8));
+        body.addView(label);
     }
 
     private void recoverWechat() {
@@ -436,7 +919,7 @@ public final class MainActivity extends Activity {
                         : "微信收银台不提供可读取文字时，账本会短暂读取收银及结果窗口的画面，在手机上识别付款成功和金额。画面用完即丢弃。")
                 .setNegativeButton("取消", null).setPositiveButton(enabled ? "关闭" : "开启", (d, which) -> {
                     PaymentOcr.setAutoEnabled(this, !enabled);
-                    render();
+                    render(0, false);
                     if (!enabled && Build.VERSION.SDK_INT >= 35 && !WechatCheckout.hasUsageAccess(this)) {
                         getWindow().getDecorView().post(this::requestCheckoutAccess);
                     }
@@ -455,10 +938,11 @@ public final class MainActivity extends Activity {
     private void preview() {
         PaymentScreen screen = PaymentScreen.connected;
         if (screen != null && screen.preview()) return;
-        android.app.Dialog dialog = new android.app.Dialog(this);
-        dialog.setContentView(PaymentCard.preview(this, dialog::dismiss));
+        Dialog dialog = createSheetDialog();
+        PaymentCard sample = PaymentCard.preview(this, dialog::dismiss);
+        dialog.setContentView(sample);
         dialog.show();
-        android.view.Window window = dialog.getWindow();
+        Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawableResource(android.R.color.transparent);
             window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
@@ -467,18 +951,41 @@ public final class MainActivity extends Activity {
             parameters.y = dp(16);
             window.setAttributes(parameters);
         }
+        sample.animateIn();
     }
 
-    private void setting(LinearLayout list, String name, String hint, String action, Runnable run) {
+    private void setting(LinearLayout list, String name, String hint, String action, boolean active, Runnable run) {
+        if (list.getChildCount() > 0) list.addView(Ui.divider(this));
         LinearLayout line = Ui.row(this);
-        line.setPadding(0, dp(9), 0, dp(9));
+        line.setPadding(0, dp(12), 0, dp(12));
         LinearLayout copy = Ui.column(this);
-        copy.addView(Ui.text(this, name, 16, Ui.INK, true));
-        TextView description = Ui.text(this, hint, 13, Ui.MUTED, false);
-        description.setPadding(0, dp(4), 0, 0);
+        copy.setPadding(0, 0, dp(12), 0);
+        copy.addView(Ui.text(this, name, 15.5f, Ui.ink(this), true));
+        TextView description = Ui.text(this, hint, 12.5f, Ui.muted(this), false);
+        description.setPadding(0, dp(3), 0, 0);
         copy.addView(description);
         line.addView(copy, weighted());
-        line.addView(Ui.button(this, action, false, run));
+        TextView pill = Ui.pillButton(this, action,
+                active ? Ui.statusOnBg(this) : Ui.paper(this),
+                active ? Ui.statusOnInk(this) : Ui.accentText(this),
+                active ? Color.TRANSPARENT : Ui.line(this),
+                run);
+        line.addView(pill);
+        list.addView(line);
+    }
+
+    private void toolSetting(LinearLayout list, String name, String hint, String action, Runnable run) {
+        if (list.getChildCount() > 0) list.addView(Ui.divider(this));
+        LinearLayout line = Ui.row(this);
+        line.setPadding(0, dp(12), 0, dp(12));
+        LinearLayout copy = Ui.column(this);
+        copy.setPadding(0, 0, dp(12), 0);
+        copy.addView(Ui.text(this, name, 15.5f, Ui.ink(this), true));
+        TextView description = Ui.text(this, hint, 12.5f, Ui.muted(this), false);
+        description.setPadding(0, dp(3), 0, 0);
+        copy.addView(description);
+        line.addView(copy, weighted());
+        line.addView(Ui.pillButton(this, action, Ui.soft(this), Ui.accentText(this), Color.TRANSPARENT, run));
         list.addView(line);
     }
 
@@ -506,7 +1013,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
-        if (requestCode == ALLOW_NOTIFICATIONS) render();
+        if (requestCode == ALLOW_NOTIFICATIONS) render(0, false);
     }
 
     private void selectBill() {
@@ -520,7 +1027,7 @@ public final class MainActivity extends Activity {
         if (request != PICK_BILL || result != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         importing = true;
-        render();
+        render(0, false);
         IMPORTER.execute(() -> {
             String resultText;
             int added = 0;
@@ -542,9 +1049,10 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private LinearLayout card(int color, int padding) {
+    private LinearLayout card(int padding) {
         LinearLayout card = Ui.column(this);
-        card.setBackground(Ui.bg(this, color, 20));
+        card.setBackground(Ui.outlinedBg(this, Ui.paper(this), Ui.line(this), 1, 20));
+        card.setElevation(Ui.dpF(this, Ui.isDark(this) ? 0f : 1.5f));
         card.setPadding(dp(padding), dp(padding), dp(padding), dp(padding));
         return card;
     }

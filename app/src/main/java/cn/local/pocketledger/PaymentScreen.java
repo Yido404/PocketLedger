@@ -299,9 +299,11 @@ public final class PaymentScreen extends AccessibilityService {
         Rect area = new Rect();
         root.getBoundsInScreen(area);
         if (area.isEmpty()) return;
-        AlipaySummary summary = new AlipaySummary(area.top + area.height() * 36 / 100);
+        AlipaySummary summary = new AlipaySummary(area.top + area.height() * 36 / 100,
+                area.top + area.height() * 68 / 100);
         summary.collect(root, 0);
-        Payment payment = Payment.alipayResult(String.join("\n", summary.header), summary.hasCompletion,
+        Payment payment = Payment.alipayResult(String.join("\n", summary.header),
+                String.join("\n", summary.details), summary.hasCompletion,
                 Payment.alipayCashierRoute(route), System.currentTimeMillis(), screenSignal);
         if (payment == null || (payment.cents == null && screenSignal.equals(lastAlipaySignal))) return;
         lastAlipaySignal = screenSignal;
@@ -313,12 +315,17 @@ public final class PaymentScreen extends AccessibilityService {
 
     private static final class AlipaySummary {
         final Set<String> header = new LinkedHashSet<>();
+        final Set<String> details = new LinkedHashSet<>();
         final int headerBottom;
+        final int detailBottom;
         final Rect bounds = new Rect();
-        int remaining = 320;
+        int remaining = 360;
         boolean hasCompletion;
 
-        AlipaySummary(int headerBottom) { this.headerBottom = headerBottom; }
+        AlipaySummary(int headerBottom, int detailBottom) {
+            this.headerBottom = headerBottom;
+            this.detailBottom = detailBottom;
+        }
 
         void collect(AccessibilityNodeInfo node, int depth) {
             if (--remaining < 0 || depth > 25 || !node.isVisibleToUser() || node.isPassword()) return;
@@ -326,6 +333,9 @@ public final class PaymentScreen extends AccessibilityService {
             if (bounds.top < headerBottom) {
                 add(header, node.getText());
                 add(header, node.getContentDescription());
+            } else if (bounds.top < detailBottom) {
+                add(details, node.getText());
+                add(details, node.getContentDescription());
             }
             if (!hasCompletion) {
                 hasCompletion = completion(node.getText()) || completion(node.getContentDescription());
@@ -415,7 +425,8 @@ public final class PaymentScreen extends AccessibilityService {
             return;
         }
         if (receiptButton == null && Build.VERSION.SDK_INT >= 34 && overlay == null && !scanning) {
-            TextView button = Ui.button(this, "识别这笔", true, this::scanReceipt);
+            TextView button = Ui.pillButton(this, "识别这笔", Ui.green(this), Ui.onPrimary(this), android.graphics.Color.TRANSPARENT, this::scanReceipt);
+            button.setPadding(Ui.dp(this, 18), Ui.dp(this, 10), Ui.dp(this, 18), Ui.dp(this, 10));
             button.setElevation(Ui.dp(this, 10));
             WindowManager.LayoutParams params = new WindowManager.LayoutParams(-2, -2,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -428,6 +439,7 @@ public final class PaymentScreen extends AccessibilityService {
             try {
                 addOverlay(button, params);
                 receiptButton = button;
+                Ui.animateEnter(button, 0, 14f);
                 android.util.Log.d("PocketLedgerReceipt", "Receipt button displayed");
             } catch (RuntimeException e) {
                 android.util.Log.d("PocketLedgerReceipt", "Receipt button unavailable: " + e.getClass().getSimpleName());
@@ -532,7 +544,7 @@ public final class PaymentScreen extends AccessibilityService {
             if (detected != null) {
                 checkoutMatched = detected.cents != null;
                 PaymentPrompts.receive(this, new Payment(detected.platform, detected.cents, detected.merchant,
-                        detected.order, detected.time, Payment.CHECKOUT, detected.signal));
+                        detected.category, detected.order, detected.time, Payment.CHECKOUT, detected.signal));
             }
             android.util.Log.d("PocketLedgerCheckout", "Checkout capture status=" + error
                     + ", success=" + (detected != null) + ", amount=" + checkoutMatched);
@@ -619,6 +631,7 @@ public final class PaymentScreen extends AccessibilityService {
             PaymentPrompts.openEditor(this, id, true);
             next();
         };
+        final PaymentCard[] holder = new PaymentCard[1];
         PaymentCard panel = new PaymentCard(this, row.platform, () -> {
             next();
             PaymentPrompts.showFeedback(this, Ledger.PENDING, row.cents, false);
@@ -632,11 +645,13 @@ public final class PaymentScreen extends AccessibilityService {
             } else if (current.cents == null) {
                 edit.run();
             } else {
-                PaymentPrompts.decide(this, id, Ledger.SAVED);
+                String cat = holder[0] != null ? holder[0].selectedCategory() : null;
+                PaymentPrompts.decide(this, id, Ledger.SAVED, cat);
                 next();
             }
         }, edit);
-        panel.showPayment(row.cents, row.merchant);
+        holder[0] = panel;
+        panel.showPayment(row.cents, row.merchant, row.category);
         return display(panel, id);
     }
 
@@ -661,6 +676,8 @@ public final class PaymentScreen extends AccessibilityService {
         }
         overlay = panel;
         overlayId = id;
+        panel.animateIn();
+        panel.startCountdown(16_000);
         handler.postDelayed(expire, 16_000);
         return true;
     }
@@ -735,11 +752,23 @@ public final class PaymentScreen extends AccessibilityService {
         if (overlay == null || id != overlayId) return;
         Ledger.Entry row = Ledger.get(this).entry(id);
         if (row == null) return;
-        overlay.showPayment(row.cents, row.merchant);
+        overlay.showPayment(row.cents, row.merchant, row.category);
     }
 
     private void next() {
-        removeOverlay();
+        PaymentCard current = overlay;
+        if (current != null) {
+            handler.removeCallbacks(expire);
+            current.animateOut(() -> {
+                if (overlay == current) removeOverlay();
+                showQueued();
+            });
+            return;
+        }
+        showQueued();
+    }
+
+    private void showQueued() {
         while (overlay == null && !queued.isEmpty()) {
             long id = queued.removeFirst();
             if (!offer(id)) PaymentPrompts.notifyPending(this, id);
