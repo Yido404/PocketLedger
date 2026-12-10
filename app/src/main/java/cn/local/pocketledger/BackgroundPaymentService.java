@@ -102,7 +102,7 @@ public final class BackgroundPaymentService extends Service {
 
     private String status() {
         if (!PaymentScreen.permissionEnabled(this)) return "付款页面识别已关闭，点此开启";
-        if (PaymentScreen.connected == null) return "付款页面识别正在连接";
+        if (PaymentScreen.connected == null) return "付款页面识别已断开，点此重新开关无障碍";
         if (!PaymentNotifications.connected) return "付款页面识别运行中 · 通知识别未连接";
         return "付款页面和通知识别运行中";
     }

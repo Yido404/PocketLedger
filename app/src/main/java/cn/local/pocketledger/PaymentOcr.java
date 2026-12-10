@@ -48,8 +48,8 @@ final class PaymentOcr {
             String text = normalize(tess.getUTF8Text());
             if (!receipt) {
                 // The success tick is sometimes read as an extra glyph before the short heading.
-                text = text.replaceAll("(?m)^\\h*[多●✓✔√☑]\\h*(?=支付成功\\h*$)", "")
-                        .replaceAll("(?m)^\\h*[Yy]\\h*(?=\\d+\\.\\d{2}\\h*$)", "¥");
+                text = text.replaceAll("(?m)^\\h*[多●✓✔√☑○◎©♡*•·\\-]{1,2}\\h*(?=(?:支付成功|付款成功|支付完成|转账成功|红包发送成功)\\h*$)", "")
+                        .replaceAll("(?m)^\\h*[Yy￥羊半]\\h*(?=\\d+(?:,\\d{3})*\\.\\d{2}\\h*$)", "¥");
             }
             return text;
         } finally {
@@ -87,15 +87,20 @@ final class PaymentOcr {
         int height = screenshot.getHeight();
         int margin = width / 20;
         Rect crop = new Rect(margin, receipt ? height / 12 : height / 25, width - margin,
-                receipt ? height * 7 / 10 : height / 2);
+                receipt ? height * 7 / 10 : height * 64 / 100);
         int outputWidth = Math.min(crop.width(), 1024);
         int outputHeight = Math.max(1, Math.round((float) crop.height() * outputWidth / crop.width()));
         Bitmap prepared = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888);
         Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
         ColorMatrix matrix = new ColorMatrix();
         matrix.setSaturation(0);
-        int background = screenshot.getPixel(margin, height / 5);
-        if (Color.red(background) + Color.green(background) + Color.blue(background) < 350) {
+        int sampleX = Math.max(1, margin / 2);
+        int lumaSum = 0;
+        for (int y : new int[]{height / 6, height / 4, height / 3}) {
+            int px = screenshot.getPixel(sampleX, Math.min(height - 1, Math.max(0, y)));
+            lumaSum += Color.red(px) + Color.green(px) + Color.blue(px);
+        }
+        if (lumaSum / 3 < 350) {
             matrix.postConcat(new ColorMatrix(new float[]{
                     -1, 0, 0, 0, 255,
                     0, -1, 0, 0, 255,

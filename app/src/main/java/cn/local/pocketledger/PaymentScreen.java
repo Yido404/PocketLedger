@@ -179,39 +179,59 @@ public final class PaymentScreen extends AccessibilityService {
             nextCheckoutScan = 0;
             checkoutAttempts = 0;
             checkoutMatched = false;
-            android.util.Log.d("PocketLedgerCheckout", "WeChat checkout window opened");
+            android.util.Log.d("PocketLedgerCheckout", "WeChat checkout window opened: " + checkout.route);
         }
         if (checkoutMatched || scanning || receiptUntil > SystemClock.elapsedRealtime()
                 || nextCheckoutScan > SystemClock.elapsedRealtime()) return;
         if (checkoutAttempts > 0 && System.currentTimeMillis() - checkout.openedAt > 3 * 60_000) return;
         int focus = checkoutWindow();
-        if (focus < 0) return;
         checkoutAttempts++;
-        nextCheckoutScan = SystemClock.elapsedRealtime() + Math.min(checkoutAttempts * 650L, 2500);
+        nextCheckoutScan = SystemClock.elapsedRealtime() + Math.min(550L + checkoutAttempts * 150L, 1200L);
         scanWindow(false, checkout, focus);
     }
 
     private int checkoutWindow() {
-        for (AccessibilityWindowInfo window : getWindows()) {
-            if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || !window.isFocused()) continue;
-            if ("微信".contentEquals(window.getTitle() == null ? "" : window.getTitle())) return window.getId();
-            AccessibilityNodeInfo root = window.getRoot();
-            if (root == null) continue;
-            try {
-                CharSequence pkg = root.getPackageName();
-                if (pkg != null && WechatCheckout.PACKAGE.contentEquals(pkg)) return window.getId();
-            } finally {
-                root.recycle();
+        int unknownFocused = UNKNOWN_RECEIPT_WINDOW;
+        try {
+            for (AccessibilityWindowInfo window : getWindows()) {
+                if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || !window.isFocused()) continue;
+                CharSequence title = window.getTitle();
+                if (title != null && title.toString().contains("微信")) return window.getId();
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null) {
+                    unknownFocused = window.getId();
+                    continue;
+                }
+                try {
+                    CharSequence pkg = root.getPackageName();
+                    if (pkg != null && WechatCheckout.PACKAGE.contentEquals(pkg)) return window.getId();
+                } finally {
+                    root.recycle();
+                }
             }
+        } catch (RuntimeException ignored) {
+            return UNKNOWN_RECEIPT_WINDOW;
         }
-        return -1;
+        return unknownFocused;
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
+        try {
+            handleAccessibilityEvent(event);
+        } catch (RuntimeException exception) {
+            android.util.Log.w("PocketLedgerCheckout", "Accessibility event handling failed", exception);
+        }
+    }
+
+    private void handleAccessibilityEvent(AccessibilityEvent event) {
         CharSequence packageName = event.getPackageName();
         if (event.getEventType() == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             if (checkoutPaused && getSystemService(PowerManager.class).isInteractive()) resumeCheckoutWatch();
             if (packageName == null || Payment.ALIPAY_PACKAGE.contentEquals(packageName)) scheduleAlipayProbe();
+            if (packageName == null || WechatCheckout.PACKAGE.contentEquals(packageName)) {
+                nextCheckoutScan = 0;
+                scheduleCheckoutWatch(120);
+            }
             return;
         }
         if (packageName == null || Payment.platform(packageName.toString()) == null) return;
@@ -229,13 +249,18 @@ public final class PaymentScreen extends AccessibilityService {
             boolean appActivity = className.startsWith(activePackage)
                     || (Payment.ALIPAY.equals(Payment.platform(activePackage)) && className.startsWith("com.alipay."));
             if (appActivity && !route.equals(className)) {
-                if (Payment.wechatCheckoutBridge(className)) {
+                if (Payment.wechatCheckoutEntry(className)) {
                     checkoutAt = SystemClock.elapsedRealtime();
                     clearRead();
-                } else if (!Payment.wechatLiteCheckout(className)) {
+                } else if (!Payment.wechatLiteCheckout(className) && !Payment.wechatKindaCheckout(className)) {
                     clearRead();
                 }
                 route = className;
+                if (WechatCheckout.PACKAGE.contentEquals(packageName)) {
+                    nextCheckoutScan = 0;
+                    handler.removeCallbacks(checkoutWatch);
+                    scheduleCheckoutWatch(120);
+                }
             }
         }
         if (Payment.ALIPAY_PACKAGE.contentEquals(packageName)) {
@@ -360,7 +385,8 @@ public final class PaymentScreen extends AccessibilityService {
 
     private boolean checkoutVisible() {
         if (Payment.wechatLiteCheckout(route)) {
-            return checkoutAt >= 0 && SystemClock.elapsedRealtime() - checkoutAt < 5 * 60_000;
+            return route.contains("Transparent")
+                    || (checkoutAt >= 0 && SystemClock.elapsedRealtime() - checkoutAt < 5 * 60_000);
         }
         return Payment.paymentRoute(route) || Payment.resultRoute(route);
     }
@@ -395,7 +421,8 @@ public final class PaymentScreen extends AccessibilityService {
         if (lookup && submitReceipt(body)) return;
         if (checkoutVisible()) submitCheckout(body);
         boolean checkoutWindow = checkoutVisible() && Payment.WECHAT.equals(Payment.platform(activePackage))
-                && (Payment.wechatLiteCheckout(route) || Payment.resultRoute(route))
+                && (Payment.wechatLiteCheckout(route) || Payment.wechatKindaCheckout(route)
+                        || Payment.wechatBarcodeCheckout(route) || Payment.resultRoute(route))
                 && (lastRead == null || lastRead.cents == null) && PaymentOcr.autoEnabled(this)
                 && !WechatCheckout.hasUsageAccess(this);
         if (!lookup && checkoutWindow) scanWindow(false, null, windowId);
@@ -486,7 +513,7 @@ public final class PaymentScreen extends AccessibilityService {
     }
 
     private void scanWindow(boolean receipt, WechatCheckout checkout, int capturedWindow) {
-        if (Build.VERSION.SDK_INT < 34 || (!receipt && capturedWindow < 0) || scanning) return;
+        if (Build.VERSION.SDK_INT < 34 || (!receipt && checkout == null && capturedWindow < 0) || scanning) return;
         if (checkout == null) {
             if (scannedWindow != capturedWindow) {
                 scannedWindow = capturedWindow;
@@ -538,16 +565,26 @@ public final class PaymentScreen extends AccessibilityService {
         if (connected != this) return;
         if (checkout != null) {
             if (observedCheckout != checkout.openedAt || !PaymentOcr.autoEnabled(this)) return;
-            if (error == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) return;
+            if (error == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                // User is entering payment password/biometric; stay fast to catch the result screen immediately after.
+                checkoutAttempts = 0;
+                nextCheckoutScan = SystemClock.elapsedRealtime() + 450L;
+                return;
+            }
+            if (error == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                checkoutAttempts = Math.max(0, checkoutAttempts - 1);
+                nextCheckoutScan = SystemClock.elapsedRealtime() + 500L;
+                return;
+            }
             Payment detected = Payment.detect(Payment.WECHAT, "", text, checkout.route,
-                    checkout.startedAt, Payment.SCREEN, checkout.signal());
+                    System.currentTimeMillis(), Payment.SCREEN, checkout.signal());
             if (detected != null) {
                 checkoutMatched = detected.cents != null;
                 PaymentPrompts.receive(this, new Payment(detected.platform, detected.cents, detected.merchant,
                         detected.category, detected.order, detected.time, Payment.CHECKOUT, detected.signal));
             }
-            android.util.Log.d("PocketLedgerCheckout", "Checkout capture status=" + error
-                    + ", success=" + (detected != null) + ", amount=" + checkoutMatched);
+            android.util.Log.d("PocketLedgerCheckout", "Checkout capture route=" + checkout.route
+                    + ", status=" + error + ", success=" + (detected != null) + ", amount=" + checkoutMatched);
             return;
         }
         if (receipt) {
@@ -577,14 +614,16 @@ public final class PaymentScreen extends AccessibilityService {
         if (lastRead != null && ((!p.order.isEmpty() && !lastRead.order.isEmpty() && !p.order.equals(lastRead.order))
                 || (p.cents != null && lastRead.cents != null && !p.cents.equals(lastRead.cents)))) {
             key = UUID.randomUUID().toString();
-            p = new Payment(p.platform, p.cents, p.merchant, p.order, p.time, p.source, "screen:" + key);
+            p = new Payment(p.platform, p.cents, p.merchant, p.category, p.order, p.time, p.source, "screen:" + key);
         } else if (lastRead != null) {
             boolean addedAmount = lastRead.cents == null && p.cents != null;
             boolean addedOrder = lastRead.order.isEmpty() && !p.order.isEmpty();
             boolean addedMerchant = lastRead.merchant.isEmpty() && !p.merchant.isEmpty();
-            if (!addedAmount && !addedOrder && !addedMerchant) return;
+            boolean addedCategory = lastRead.category.isEmpty() && !p.category.isEmpty();
+            if (!addedAmount && !addedOrder && !addedMerchant && !addedCategory) return;
             p = new Payment(p.platform, p.cents == null ? lastRead.cents : p.cents,
                     p.merchant.isEmpty() ? lastRead.merchant : p.merchant,
+                    p.category.isEmpty() ? lastRead.category : p.category,
                     p.order.isEmpty() ? lastRead.order : p.order, lastRead.time, p.source, p.signal);
         }
         signal = key;

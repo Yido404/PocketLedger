@@ -104,6 +104,10 @@ public final class MainActivity extends Activity {
         super.onResume();
         ledger.observe(ledgerChanged);
         BackgroundPaymentService.startIfEnabled(this);
+        if (listenerEnabled() && !PaymentNotifications.connected) {
+            android.service.notification.NotificationListenerService.requestRebind(
+                    new ComponentName(this, PaymentNotifications.class));
+        }
         syncSystemBars();
         render(0, false);
     }
@@ -338,13 +342,29 @@ public final class MainActivity extends Activity {
         body.addView(inbox);
         if (staggerEnter) Ui.animateEnter(inbox, 35, 12f);
 
-        if (!screenEnabled()) {
+        if (!screenEnabled() || !screenConnected()) {
             space(body, 10);
+            boolean enabled = screenEnabled();
             LinearLayout banner = Ui.row(this);
             banner.setBackground(Ui.ripple(this, Ui.outlinedBg(this, Ui.warnBg(this), Ui.warnBorder(this), 1, 16), 16));
             banner.setPadding(dp(16), dp(12), dp(14), dp(12));
             Ui.setupButtonBehavior(banner, () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-            TextView warnCopy = Ui.text(this, "付款页面识别已关闭，无法自动弹出记账卡片", 13, Ui.warnInk(this), false);
+            TextView warnCopy = Ui.text(this,
+                    enabled ? "付款页面识别被系统断开，需重新开关无障碍以恢复弹出"
+                            : "付款页面识别已关闭，无法自动弹出记账卡片",
+                    13, Ui.warnInk(this), false);
+            banner.addView(warnCopy, weighted());
+            TextView warnAction = Ui.text(this, enabled ? "去恢复 ›" : "去开启 ›", 13, Ui.warnInk(this), true);
+            warnAction.setPadding(dp(8), 0, 0, 0);
+            banner.addView(warnAction);
+            body.addView(banner);
+        } else if (!listenerEnabled()) {
+            space(body, 10);
+            LinearLayout banner = Ui.row(this);
+            banner.setBackground(Ui.ripple(this, Ui.outlinedBg(this, Ui.warnBg(this), Ui.warnBorder(this), 1, 16), 16));
+            banner.setPadding(dp(16), dp(12), dp(14), dp(12));
+            Ui.setupButtonBehavior(banner, () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+            TextView warnCopy = Ui.text(this, "建议同时开启付款通知识别，无结果页或免密支付也能识别", 13, Ui.warnInk(this), false);
             banner.addView(warnCopy, weighted());
             TextView warnAction = Ui.text(this, "去开启 ›", 13, Ui.warnInk(this), true);
             warnAction.setPadding(dp(8), 0, 0, 0);
@@ -847,11 +867,23 @@ public final class MainActivity extends Activity {
                     }
                     render(0, false);
                 });
-        setting(settings, "付款页面识别", "读取支付宝和微信付款结果页上可访问的文字，并弹出记账框。",
-                screenEnabled() ? "● 已开启" : "去开启", screenEnabled(),
+        boolean screenOn = screenEnabled();
+        boolean screenLive = screenOn && screenConnected();
+        setting(settings, "付款页面识别",
+                screenOn && !screenLive
+                        ? "系统已断开无障碍服务，请进入系统设置关闭再重新开启。"
+                        : "读取支付宝和微信付款结果页上可访问的文字，并弹出记账框。",
+                screenLive ? "● 运行中" : screenOn ? "已断开" : "去开启", screenLive,
                 () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        setting(settings, "付款通知识别", "从支付宝和微信的系统通知中识别付款。",
-                listenerEnabled() ? "● 已开启" : "去开启", listenerEnabled(),
+        boolean batteryExempt = ignoringBatteryOptimizations();
+        setting(settings, "防后台被系统回收", "允许随手账本不受电池优化限制，避免无障碍服务静默掉线。",
+                batteryExempt ? "● 已放行" : "去设置", batteryExempt,
+                () -> startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)));
+        boolean listenerOn = listenerEnabled();
+        boolean listenerLive = listenerOn && PaymentNotifications.connected;
+        setting(settings, "付款通知识别",
+                "与页面识别同时开启：跳过结果页、免密/自动扣款时从系统通知兜底，重复自动合并。",
+                listenerLive ? "● 运行中" : listenerOn ? "重连中" : "去开启", listenerLive,
                 () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
         boolean notifOn = PaymentPrompts.notificationsEnabled(this);
         setting(settings, "账本提醒", "付款弹框无法显示时，在通知栏留下提醒。",
@@ -991,6 +1023,15 @@ public final class MainActivity extends Activity {
 
     private boolean screenEnabled() {
         return PaymentScreen.permissionEnabled(this);
+    }
+
+    private boolean screenConnected() {
+        return PaymentScreen.connected != null;
+    }
+
+    private boolean ignoringBatteryOptimizations() {
+        android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
     }
 
     private boolean listenerEnabled() {

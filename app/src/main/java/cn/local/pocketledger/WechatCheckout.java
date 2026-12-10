@@ -52,33 +52,58 @@ final class WechatCheckout {
         if (events == null) return null;
         String foreground = "";
         long resumedAt = 0;
+        long pausedAt = 0;
         long bridgeAt = 0;
+        long entryAt = 0;
         WechatCheckout checkout = null;
         UsageEvents.Event event = new UsageEvents.Event();
         while (events.hasNextEvent()) {
             if (!events.getNextEvent(event)) break;
             String activity = event.getClassName();
             if (activity == null) continue;
-            if (event.getEventType() == UsageEvents.Event.ACTIVITY_RESUMED) {
+            int type = event.getEventType();
+            long ts = event.getTimeStamp();
+            if (type == UsageEvents.Event.ACTIVITY_RESUMED) {
                 foreground = activity;
-                resumedAt = event.getTimeStamp();
+                resumedAt = ts;
                 if (Payment.wechatCheckoutBridge(activity)) bridgeAt = resumedAt;
-                if (checkout == null || !checkout.route.equals(activity)) {
-                    checkout = identify(activity, resumedAt, bridgeAt);
+                if (Payment.wechatCheckoutEntry(activity)) entryAt = resumedAt;
+                boolean sameOngoing = checkout != null && checkout.route.equals(activity)
+                        && (pausedAt == 0 || resumedAt - pausedAt <= 25_000);
+                if (!sameOngoing) {
+                    checkout = identify(activity, resumedAt, bridgeAt, entryAt);
                 }
-            } else if (activity.equals(foreground)) {
-                foreground = "";
+                pausedAt = 0;
+            } else if (type == UsageEvents.Event.ACTIVITY_PAUSED) {
+                if (activity.equals(foreground)) {
+                    foreground = "";
+                    pausedAt = ts;
+                }
+            } else if (type == UsageEvents.Event.ACTIVITY_STOPPED) {
+                if (activity.equals(foreground)) foreground = "";
+                if (checkout != null && checkout.route.equals(activity)) {
+                    checkout = null;
+                    pausedAt = 0;
+                }
             }
         }
         return checkout != null && checkout.route.equals(foreground) ? checkout : null;
     }
 
-    static WechatCheckout identify(String foreground, long resumedAt, long bridgeAt) {
+    static WechatCheckout identify(String foreground, long resumedAt, long bridgeAt, long entryAt) {
         if (resumedAt <= 0) return null;
         if (Payment.resultRoute(foreground)) return new WechatCheckout(foreground, resumedAt, resumedAt);
-        if (Payment.wechatLiteCheckout(foreground) && bridgeAt > 0 && resumedAt - bridgeAt >= 0
-                && resumedAt - bridgeAt <= 30_000) {
-            return new WechatCheckout(foreground, resumedAt, bridgeAt);
+        if (Payment.wechatKindaCheckout(foreground) || Payment.wechatBarcodeCheckout(foreground)) {
+            return new WechatCheckout(foreground, resumedAt, resumedAt);
+        }
+        if (Payment.wechatLiteCheckout(foreground)) {
+            if (bridgeAt > 0 && resumedAt - bridgeAt >= 0 && resumedAt - bridgeAt <= 60_000) {
+                return new WechatCheckout(foreground, resumedAt, bridgeAt);
+            }
+            if (foreground.contains("Transparent")
+                    || (entryAt > 0 && resumedAt - entryAt >= 0 && resumedAt - entryAt <= 180_000)) {
+                return new WechatCheckout(foreground, resumedAt, resumedAt);
+            }
         }
         return null;
     }

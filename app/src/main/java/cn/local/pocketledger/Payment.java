@@ -22,20 +22,23 @@ final class Payment {
     static final String[] CATEGORIES = {"餐饮", "购物", "交通", "日用", "娱乐", "转账", "缴费", "医疗", "其他"};
     static final String[] QUICK_CATEGORIES = {"餐饮", "购物", "交通", "日用", "转账", "其他"};
 
-    private static final String COMPLETED = "支付成功|付款成功|支付完成|付款完成|交易完成|转账成功|红包发送成功|红包已发送|扣款成功|交易成功";
+    private static final String COMPLETED = "支付成功|付款成功|支付完成|付款完成|交易完成|转账成功|红包发送成功|红包已发送|扣款成功|扣费成功|交易成功";
     private static final String NUMBER = "([0-9]{1,9}(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)(?![0-9.,])";
     private static final Pattern LABELED = Pattern.compile(
-            "(?:实付金额|实际支付|付款金额|支付金额|消费金额|扣款金额|实付|成功支付|成功付款|付款成功|支付成功|已支付|已付款|完成支付|支出|消费|扣款成功)"
-                    + "[：:\\s]*([¥]?)\\s*" + NUMBER + "(\\s*元)?");
+            "(?:实付金额|实际支付|付款金额|支付金额|消费金额|扣款金额|扣费金额|转账金额|实付|成功支付|成功付款|付款成功|支付成功|已支付|已付款|已扣款|已扣费|完成支付|免密支付|免密扣款|自动扣款|自动扣费|消费了|支付了|付款了|支出|消费|付款|支付|扣款|扣费|转账|扣款成功)"
+                    + "[：:\\s]*([¥￥]?)\\s*" + NUMBER + "(\\s*元)?");
     private static final Pattern CURRENCY = Pattern.compile(
-            "¥\\s*" + NUMBER + "|" + NUMBER + "\\s*元");
+            "[¥￥]\\s*" + NUMBER + "|" + NUMBER + "\\s*元");
     private static final Pattern AMOUNT_FIELD = Pattern.compile(
-            "(?:实付金额|实际支付|付款金额|支付金额|消费金额|扣款金额)[：:\\s]+\\s*" + NUMBER);
+            "(?:实付金额|实际支付|付款金额|支付金额|消费金额|扣款金额|扣费金额|转账金额)[：:\\s]+[¥￥]?\\s*" + NUMBER);
     private static final Pattern POSITIVE_INPUT = Pattern.compile("[0-9]{1,9}(?:\\.[0-9]{1,2})?");
     private static final Pattern SUCCESS = Pattern.compile(COMPLETED
-            + "|已成功(?:付款|支付|扣款)|你已(?:付款|支付)|您已(?:付款|支付)|已付款|已支付|完成支付|成功支付|成功付款|[微]信支付凭证|支付宝付款凭证|(?:自动)?扣费成功");
+            + "|已成功(?:付款|支付|扣款|扣费|转账)|(?:你|您)已(?:付款|支付|扣款|消费|向[^\\r\\n]{1,30}?(?:付款|支付|转账))|(?:向|给)[^\\r\\n]{1,30}?(?:付款|支付|转账)[¥￥]?\\s*[0-9]"
+            + "|(?:在)[^\\r\\n]{1,30}?(?:消费|付款|支付)(?:了)?[¥￥]?\\s*[0-9]"
+            + "|已付款|已支付|已扣款|已扣费|完成支付|成功支付|成功付款|免密(?:支付|扣款|扣费)|自动(?:扣款|扣费)|[微]信支付凭证|支付宝付款凭证|支出提醒|付款提醒|扣款通知|消费提醒|动账通知"
+            + "|(?:支出|消费|付款|支付|扣款|扣费)(?:了)?\\s*(?:[¥￥]\\s*" + NUMBER + "|" + NUMBER + "\\s*元)");
     private static final Pattern EXCLUDE = Pattern.compile(
-            "退款|已撤销|已关闭|撤销成功|付款失败|支付失败|未支付|待付款|待支付|待确认收款|提现|充值成功|转入成功|到账通知|收款成功|收款到账|成功收款|已收款|收钱到账|收入金额|付款码已开启|验证码");
+            "退款|已撤销|已关闭|撤销成功|付款失败|支付失败|扣款失败|未支付|待付款|待支付|待确认收款|提现|充值成功|转入成功|到账通知|收款成功|收款到账|成功收款|已收款|收钱到账|收入金额|向你转账|给你转账|发来一个红包|付款码已开启|验证码|账单已出|还款提醒|额度提升|领红包|抽奖|优惠券|立减金|消费券|代金券|体验金|待领取");
     private static final Pattern ORDER = Pattern.compile(
             "(?:支付宝交易号|微信支付单号|微信支付订单号|微信支付交易号|交易单号|交易订单号|交易号)[：:\\s]*([0-9]{15,40})(?![0-9])");
     private static final Pattern MERCHANT = Pattern.compile(
@@ -66,15 +69,15 @@ final class Payment {
     private static final Pattern ALIPAY_SUCCESS_AMOUNT = Pattern.compile(
             "(?m)^\\h*(?:支付成功|付款成功|支付完成)\\h*[:：]?\\h*¥\\h*" + NUMBER + "\\h*$");
     private static final Pattern WECHAT_SENDER = Pattern.compile(
-            "(?:\\[[0-9]+条\\])?\\s*(?:微信支付|微信团队·微信支付)(?:凭证|[：: ].*)?");
-    private static final Pattern WECHAT_APP_TITLE = Pattern.compile("微信(?:\\([0-9]+条新消息\\))?");
-    private static final Pattern WECHAT_BODY_SENDER = Pattern.compile("^(?:\\[[0-9]+条\\]\\s*)?微信支付[：:]");
+            "(?:\\[[0-9]+条\\])?\\s*(?:微信支付|微信团队·微信支付|微信支付服务|微信收付款)(?:凭证|[：: ].*)?");
+    private static final Pattern WECHAT_APP_TITLE = Pattern.compile("微信(?:\\([0-9]+条(?:新)?消息\\))?");
+    private static final Pattern WECHAT_BODY_SENDER = Pattern.compile("(?m)^\\s*(?:\\[[0-9]+条\\]\\s*)?微信支付(?:服务)?[：:]");
     private static final Pattern RECEIPT_DATE = Pattern.compile(
             "(?:支付时间|付款时间|交易时间)[：:\\s]*(\\d{4})[-年/.](\\d{1,2})[-月/.](\\d{1,2})日?\\s+(\\d{1,2}:\\d{2}(?::\\d{2})?)");
     private static final DateTimeFormatter DATE_TIME = DateTimeFormatter.ofPattern("uuuu/M/d H:mm[:ss]");
     private static final Pattern DEBIT = Pattern.compile("(?m)^\\h*[-−]\\h*¥?\\h*" + NUMBER + "(?:\\h*元)?\\h*$");
     private static final Pattern PAYMENT_ROUTE = Pattern.compile(
-            "wallet|payui|payresult|paymentresult|payactivity|cashier|transfer|luckymoney|payee|qrcodepay|paysuccess|h5activity|nebulamultiactivity");
+            "wallet|payui|payresult|paymentresult|payactivity|cashier|transfer|remittance|luckymoney|payee|qrcodepay|paysuccess|uipagefragmentactivity|offlinecoinpurse|collect|h5activity|nebulamultiactivity|appbrandui|mmwebviewui");
 
     private static final Pattern CAT_TRANSFER = Pattern.compile(
             "转账|红包|群收款|AA收款|亲属卡|亲情卡|二维码收款|转给");
@@ -162,6 +165,27 @@ final class Payment {
         return name != null && name.startsWith("com.tencent.mm.plugin.lite.ui.WxaLiteApp");
     }
 
+    static boolean wechatKindaCheckout(String name) {
+        return "com.tencent.mm.framework.app.UIPageFragmentActivity".equals(name);
+    }
+
+    static boolean wechatCheckoutEntry(String name) {
+        if (name == null) return false;
+        return wechatCheckoutBridge(name)
+                || name.contains("Remittance")
+                || name.contains("BaseScanUI")
+                || name.contains("AppBrandUI")
+                || name.contains("WalletOfflineCoinPurseUI")
+                || name.contains("CollectMainUI")
+                || name.contains("LuckyMoney")
+                || name.contains("MallIndex")
+                || name.contains("MMWebViewUI");
+    }
+
+    static boolean wechatBarcodeCheckout(String name) {
+        return name != null && name.contains("WalletOfflineCoinPurseUI");
+    }
+
     static boolean wechatSender(String name) {
         return WECHAT_SENDER.matcher(normalize(name)).matches();
     }
@@ -181,9 +205,10 @@ final class Payment {
             return payment(platform, all, cents, time, source, signal);
         } else {
             if (WECHAT.equals(platform) && !wechatSender(title)
-                    && !(WECHAT_APP_TITLE.matcher(title).matches() && WECHAT_BODY_SENDER.matcher(body).find())) return null;
+                    && !(WECHAT_APP_TITLE.matcher(title).matches() && WECHAT_BODY_SENDER.matcher(body).find())
+                    && !WECHAT_BODY_SENDER.matcher(body).find()) return null;
             if (!SUCCESS.matcher(all).find() && !(WECHAT.equals(platform)
-                    && Pattern.compile("消费金额|实付金额|支付金额|付款金额").matcher(all).find()
+                    && Pattern.compile("消费金额|实付金额|支付金额|付款金额|扣款金额").matcher(all).find()
                     && detectCents(all) != null)) return null;
         }
         return payment(platform, all, detectCents(all), time, source, signal);

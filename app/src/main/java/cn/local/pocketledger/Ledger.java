@@ -142,7 +142,9 @@ final class Ledger extends SQLiteOpenHelper {
                 values.put("cents", p.cents);
                 enriched = true;
             }
-            if (match.merchant.isEmpty() && !p.merchant.isEmpty()) {
+            if ((match.merchant.isEmpty() && !p.merchant.isEmpty())
+                    || (!match.merchant.isEmpty() && !p.merchant.isEmpty()
+                            && p.merchant.length() > match.merchant.length() && sameMerchant(match.merchant, p.merchant))) {
                 values.put("merchant", p.merchant);
                 if (match.state == PENDING) enriched = true;
             }
@@ -165,7 +167,7 @@ final class Ledger extends SQLiteOpenHelper {
 
     private Entry nearby(SQLiteDatabase db, Payment p) {
         if (p.source == Payment.MANUAL || p.source == Payment.DEMO) return null;
-        long range = p.source == Payment.IMPORT ? 120_000 : 20_000;
+        long range = p.source == Payment.IMPORT ? 120_000 : 45_000;
         String[] args = {p.platform, String.valueOf(p.time - range), String.valueOf(p.time + range)};
         Entry match = null;
         try (Cursor c = db.query("entries", null, "platform=? AND time BETWEEN ? AND ?", args, null, null, null)) {
@@ -174,12 +176,12 @@ final class Ledger extends SQLiteOpenHelper {
                 if ((e.sources & (p.source | Payment.DEMO)) != 0) continue;
                 if (!e.order.isEmpty() && !p.order.isEmpty() && !e.order.equals(p.order)) continue;
                 if (p.cents != null && e.cents != null && !p.cents.equals(e.cents)) continue;
-                boolean sameMerchant = !p.merchant.isEmpty() && p.merchant.equals(e.merchant);
-                if (!p.merchant.isEmpty() && !e.merchant.isEmpty() && !sameMerchant) continue;
+                boolean same = sameMerchant(p.merchant, e.merchant);
+                if (!p.merchant.isEmpty() && !e.merchant.isEmpty() && !same) continue;
                 long distance = Math.abs(e.time - p.time);
                 if (p.source == Payment.IMPORT || (e.sources & Payment.IMPORT) != 0) {
-                    if (p.cents == null || e.cents == null || (!sameMerchant && distance > 8_000)) continue;
-                } else if ((p.cents == null || e.cents == null) && !sameMerchant && distance > 6_000) {
+                    if (p.cents == null || e.cents == null || (!same && distance > 8_000)) continue;
+                } else if ((p.cents == null || e.cents == null) && !same && distance > 18_000) {
                     continue;
                 }
                 // When several payments could match, keep the new one for the user to review.
@@ -188,6 +190,15 @@ final class Ledger extends SQLiteOpenHelper {
             }
         }
         return match;
+    }
+
+    static boolean sameMerchant(String a, String b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
+        if (a.equals(b)) return true;
+        String ca = a.replaceAll("[\\s()（）·\\-—]", "");
+        String cb = b.replaceAll("[\\s()（）·\\-—]", "");
+        if (ca.length() < 2 || cb.length() < 2) return ca.equals(cb);
+        return ca.equals(cb) || ca.contains(cb) || cb.contains(ca);
     }
 
     private Entry first(SQLiteDatabase db, String condition, String[] args) {
