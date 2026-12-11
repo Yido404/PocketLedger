@@ -47,8 +47,8 @@ final class PaymentOcr {
             tess.setImage(image);
             String text = normalize(tess.getUTF8Text());
             if (!receipt) {
-                // The success tick is sometimes read as an extra glyph before the short heading.
-                text = text.replaceAll("(?m)^\\h*[多●✓✔√☑○◎©♡*•·\\-]{1,2}\\h*(?=(?:支付成功|付款成功|支付完成|转账成功|红包发送成功)\\h*$)", "")
+                // The green WeChat Pay icon before the short heading can be OCR'd as 1-3 stray chars/symbols.
+                text = text.replaceAll("(?m)^\\h*(?:[多●✓✔√☑○◎©♡]|[^\\p{IsHan}\\r\\n]){1,3}\\h*(?=(?:支付成功|付款成功|支付完成|转账成功|红包发送成功)\\h*$)", "")
                         .replaceAll("(?m)^\\h*[Yy￥羊半]\\h*(?=\\d+(?:,\\d{3})*\\.\\d{2}\\h*$)", "¥");
             }
             return text;
@@ -101,10 +101,11 @@ final class PaymentOcr {
             lumaSum += Color.red(px) + Color.green(px) + Color.blue(px);
         }
         if (lumaSum / 3 < 350) {
+            // Invert dark-mode screenshot and gently boost contrast so green headings stay crisp for Tesseract.
             matrix.postConcat(new ColorMatrix(new float[]{
-                    -1, 0, 0, 0, 255,
-                    0, -1, 0, 0, 255,
-                    0, 0, -1, 0, 255,
+                    -1.35f, 0, 0, 0, 290f,
+                    0, -1.35f, 0, 0, 290f,
+                    0, 0, -1.35f, 0, 290f,
                     0, 0, 0, 1, 0
             }));
         }

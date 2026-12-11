@@ -93,7 +93,8 @@ final class WechatCheckout {
     static WechatCheckout identify(String foreground, long resumedAt, long bridgeAt, long entryAt) {
         if (resumedAt <= 0) return null;
         if (Payment.resultRoute(foreground)) return new WechatCheckout(foreground, resumedAt, resumedAt);
-        if (Payment.wechatKindaCheckout(foreground) || Payment.wechatBarcodeCheckout(foreground)) {
+        if (Payment.wechatKindaCheckout(foreground) || Payment.wechatBarcodeCheckout(foreground)
+                || Payment.wechatRemittanceCheckout(foreground)) {
             return new WechatCheckout(foreground, resumedAt, resumedAt);
         }
         if (Payment.wechatLiteCheckout(foreground)) {

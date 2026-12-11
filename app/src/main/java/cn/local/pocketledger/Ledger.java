@@ -212,10 +212,14 @@ final class Ledger extends SQLiteOpenHelper {
     }
 
     boolean decide(long id, int state, Long cents, String merchant) {
-        return decide(id, state, cents, merchant, null);
+        return decide(id, state, cents, merchant, null, null);
     }
 
     boolean decide(long id, int state, Long cents, String merchant, String category) {
+        return decide(id, state, cents, merchant, category, null);
+    }
+
+    boolean decide(long id, int state, Long cents, String merchant, String category, String platform) {
         Entry row = entry(id);
         if (row == null || (state == SAVED && cents == null && row.cents == null)) return false;
         ContentValues values = new ContentValues();
@@ -223,8 +227,18 @@ final class Ledger extends SQLiteOpenHelper {
         if (cents != null) values.put("cents", cents);
         if (merchant != null) values.put("merchant", merchant);
         if (category != null) values.put("category", category);
-        if (getWritableDatabase().update("entries", values, "id=?", new String[]{String.valueOf(id)}) != 1) {
-            return false;
+        if (platform != null && !platform.isEmpty() && !platform.equals(row.platform)) {
+            values.put("platform", platform);
+        }
+        try {
+            if (getWritableDatabase().update("entries", values, "id=?", new String[]{String.valueOf(id)}) != 1) {
+                return false;
+            }
+        } catch (android.database.sqlite.SQLiteConstraintException conflict) {
+            values.remove("platform");
+            if (getWritableDatabase().update("entries", values, "id=?", new String[]{String.valueOf(id)}) != 1) {
+                return false;
+            }
         }
         changed();
         return true;

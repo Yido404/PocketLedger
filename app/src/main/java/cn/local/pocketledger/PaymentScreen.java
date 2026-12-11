@@ -51,6 +51,7 @@ public final class PaymentScreen extends AccessibilityService {
     };
     private final Runnable settle = this::inspectWindow;
     private final Runnable alipayProbe = this::inspectAlipayResult;
+    private final Runnable alipayLeaveReset = this::inspectAlipayResult;
     private final Runnable receiptWatch = this::updateReceiptButton;
     private final Runnable checkoutWatch = this::watchWechatCheckout;
     private final Runnable expire = this::next;
@@ -66,7 +67,10 @@ public final class PaymentScreen extends AccessibilityService {
     private long receiptUntil;
     private Payment lastRead;
     private String lastAlipaySignal = "";
-    private boolean lastAlipayHadAmount;
+    private Payment lastAlipayPayment;
+    private int lastAlipayWindowId = -1;
+    private boolean alipayResultVisible;
+    private long lastAlipayResultAt;
     private int bootCount;
     private int windowId = -1, scannedWindow = -1, scans;
     private boolean scanning;
@@ -234,10 +238,19 @@ public final class PaymentScreen extends AccessibilityService {
             }
             return;
         }
-        if (packageName == null || Payment.platform(packageName.toString()) == null) return;
+        if (packageName == null || Payment.platform(packageName.toString()) == null) {
+            if (alipayResultVisible && packageName != null
+                    && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && !getPackageName().contentEquals(packageName)
+                    && !"com.android.systemui".contentEquals(packageName)) {
+                clearAlipayResultSession();
+            }
+            return;
+        }
         if (checkoutPaused && WechatCheckout.PACKAGE.contentEquals(packageName)
                 && getSystemService(PowerManager.class).isInteractive()) resumeCheckoutWatch();
         if (!activePackage.contentEquals(packageName)) {
+            if (Payment.ALIPAY_PACKAGE.equals(activePackage)) clearAlipayResultSession();
             route = "";
             clearRead();
             activePackage = packageName.toString();
@@ -294,48 +307,102 @@ public final class PaymentScreen extends AccessibilityService {
     private void inspectAlipayResult() {
         if (connected != this || !getSystemService(PowerManager.class).isInteractive()
                 || getSystemService(KeyguardManager.class).isKeyguardLocked()) return;
-        for (AccessibilityWindowInfo window : getWindows()) {
-            if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || !window.isFocused()) continue;
-            AccessibilityNodeInfo root = window.getRoot();
-            if (root == null) continue;
+        try {
+            for (AccessibilityWindowInfo window : getWindows()) {
+                if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || !window.isFocused()) continue;
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null) continue;
+                try {
+                    if (Payment.ALIPAY_PACKAGE.equals(String.valueOf(root.getPackageName()))) {
+                        readAlipaySummary(root, window.getId());
+                    } else {
+                        clearAlipayResultSession();
+                    }
+                } finally {
+                    root.recycle();
+                }
+                return;
+            }
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return;
             try {
-                if (Payment.ALIPAY_PACKAGE.equals(String.valueOf(root.getPackageName()))) {
-                    readAlipaySummary(root, window.getId());
+                if (Payment.ALIPAY_PACKAGE.equals(String.valueOf(root.getPackageName())) && root.getWindowId() >= 0) {
+                    readAlipaySummary(root, root.getWindowId());
+                } else {
+                    clearAlipayResultSession();
                 }
             } finally {
                 root.recycle();
             }
-            return;
-        }
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) return;
-        try {
-            if (Payment.ALIPAY_PACKAGE.equals(String.valueOf(root.getPackageName())) && root.getWindowId() >= 0) {
-                readAlipaySummary(root, root.getWindowId());
-            }
-        } finally {
-            root.recycle();
+        } catch (RuntimeException exception) {
+            android.util.Log.w("PocketLedgerCheckout", "Alipay inspection failed", exception);
         }
     }
 
     private void readAlipaySummary(AccessibilityNodeInfo root, int id) {
-        String screenSignal = "alipay-window:" + bootCount + ":" + id;
-        if (screenSignal.equals(lastAlipaySignal) && lastAlipayHadAmount) return;
         Rect area = new Rect();
         root.getBoundsInScreen(area);
         if (area.isEmpty()) return;
         AlipaySummary summary = new AlipaySummary(area.top + area.height() * 36 / 100,
                 area.top + area.height() * 68 / 100);
         summary.collect(root, 0);
-        Payment payment = Payment.alipayResult(String.join("\n", summary.header),
+        long now = System.currentTimeMillis();
+        Payment parsed = Payment.alipayResult(String.join("\n", summary.header),
                 String.join("\n", summary.details), summary.hasCompletion,
-                Payment.alipayCashierRoute(route), System.currentTimeMillis(), screenSignal);
-        if (payment == null || (payment.cents == null && screenSignal.equals(lastAlipaySignal))) return;
-        lastAlipaySignal = screenSignal;
-        lastAlipayHadAmount = payment.cents != null;
+                Payment.alipayCashierRoute(route), now, "");
+        if (parsed == null) {
+            if (alipayResultVisible) {
+                if (SystemClock.elapsedRealtime() - lastAlipayResultAt > 1_200) {
+                    clearAlipayResultSession();
+                } else if (!handler.hasCallbacks(alipayLeaveReset)) {
+                    handler.postDelayed(alipayLeaveReset, 1_300);
+                }
+            }
+            return;
+        }
+        handler.removeCallbacks(alipayLeaveReset);
+        long elapsed = SystemClock.elapsedRealtime();
+        boolean sameSession = alipayResultVisible && lastAlipayPayment != null && id == lastAlipayWindowId
+                && elapsed - lastAlipayResultAt < 15_000
+                && (parsed.order.isEmpty() || lastAlipayPayment.order.isEmpty() || parsed.order.equals(lastAlipayPayment.order))
+                && (parsed.cents == null || lastAlipayPayment.cents == null || parsed.cents.equals(lastAlipayPayment.cents));
+        String sessionSignal;
+        Payment payment;
+        if (sameSession) {
+            boolean addedAmount = lastAlipayPayment.cents == null && parsed.cents != null;
+            boolean addedMerchant = lastAlipayPayment.merchant.isEmpty() && !parsed.merchant.isEmpty();
+            boolean addedOrder = lastAlipayPayment.order.isEmpty() && !parsed.order.isEmpty();
+            boolean addedCategory = lastAlipayPayment.category.isEmpty() && !parsed.category.isEmpty();
+            lastAlipayResultAt = elapsed;
+            if (!addedAmount && !addedMerchant && !addedOrder && !addedCategory) return;
+            sessionSignal = lastAlipaySignal;
+            payment = new Payment(parsed.platform,
+                    parsed.cents == null ? lastAlipayPayment.cents : parsed.cents,
+                    parsed.merchant.isEmpty() ? lastAlipayPayment.merchant : parsed.merchant,
+                    parsed.category.isEmpty() ? lastAlipayPayment.category : parsed.category,
+                    parsed.order.isEmpty() ? lastAlipayPayment.order : parsed.order,
+                    lastAlipayPayment.time, parsed.source, sessionSignal);
+        } else {
+            sessionSignal = "alipay-screen:" + bootCount + ":" + id + ":" + UUID.randomUUID();
+            payment = new Payment(parsed.platform, parsed.cents, parsed.merchant, parsed.category,
+                    parsed.order, parsed.time, parsed.source, sessionSignal);
+        }
+        alipayResultVisible = true;
+        lastAlipayWindowId = id;
+        lastAlipayResultAt = elapsed;
+        lastAlipaySignal = sessionSignal;
+        lastAlipayPayment = payment;
         Ledger.Result result = PaymentPrompts.receive(this, payment);
         android.util.Log.d("PocketLedgerCheckout", "Alipay success; new=" + result.fresh
-                + ", amount=" + lastAlipayHadAmount);
+                + ", amount=" + (payment.cents != null) + ", merchant=" + !payment.merchant.isEmpty());
+    }
+
+    private void clearAlipayResultSession() {
+        handler.removeCallbacks(alipayLeaveReset);
+        alipayResultVisible = false;
+        lastAlipayWindowId = -1;
+        lastAlipaySignal = "";
+        lastAlipayPayment = null;
     }
 
     private static final class AlipaySummary {
@@ -422,7 +489,8 @@ public final class PaymentScreen extends AccessibilityService {
         if (checkoutVisible()) submitCheckout(body);
         boolean checkoutWindow = checkoutVisible() && Payment.WECHAT.equals(Payment.platform(activePackage))
                 && (Payment.wechatLiteCheckout(route) || Payment.wechatKindaCheckout(route)
-                        || Payment.wechatBarcodeCheckout(route) || Payment.resultRoute(route))
+                        || Payment.wechatBarcodeCheckout(route) || Payment.wechatRemittanceCheckout(route)
+                        || Payment.resultRoute(route))
                 && (lastRead == null || lastRead.cents == null) && PaymentOcr.autoEnabled(this)
                 && !WechatCheckout.hasUsageAccess(this);
         if (!lookup && checkoutWindow) scanWindow(false, null, windowId);
@@ -834,6 +902,7 @@ public final class PaymentScreen extends AccessibilityService {
         checkoutAt = -1;
         dismissReceiptLookup();
         clearRead();
+        clearAlipayResultSession();
         removeOverlay();
         while (!queued.isEmpty()) PaymentPrompts.notifyPending(this, queued.removeFirst());
         if (receiverRegistered) {

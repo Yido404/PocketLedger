@@ -30,11 +30,19 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.InputStream;
+import java.time.DayOfWeek;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.TemporalAdjusters;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -47,6 +55,8 @@ public final class MainActivity extends Activity {
     private static final ExecutorService IMPORTER = Executors.newSingleThreadExecutor();
     private final Runnable ledgerChanged = () -> render(0, false);
     private YearMonth month = YearMonth.now(ZONE);
+    private boolean analysisWeekly;
+    private LocalDate analysisWeekStart = LocalDate.now(ZONE).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
     private Ledger ledger;
     private String page = "home";
     private FrameLayout rootContainer;
@@ -68,6 +78,9 @@ public final class MainActivity extends Activity {
         if (state != null) {
             page = state.getString("page", "home");
             month = YearMonth.parse(state.getString("month", month.toString()));
+            analysisWeekly = state.getBoolean("analysisWeekly", false);
+            String savedWeek = state.getString("analysisWeekStart", null);
+            if (savedWeek != null) analysisWeekStart = LocalDate.parse(savedWeek);
         }
         rootContainer = new FrameLayout(this);
         rootContainer.setBackgroundColor(Ui.back(this));
@@ -97,6 +110,8 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putString("page", page);
         out.putString("month", month.toString());
+        out.putBoolean("analysisWeekly", analysisWeekly);
+        out.putString("analysisWeekStart", analysisWeekStart.toString());
         super.onSaveInstanceState(out);
     }
 
@@ -144,6 +159,7 @@ public final class MainActivity extends Activity {
         switch (name) {
             case "pending":
             case "settings":
+            case "analysis":
                 return 1;
             case "skipped":
                 return 2;
@@ -184,6 +200,7 @@ public final class MainActivity extends Activity {
             case "pending": renderPending(body, Ledger.PENDING, staggerEnter); break;
             case "skipped": renderPending(body, Ledger.SKIPPED, staggerEnter); break;
             case "settings": renderSettings(body, staggerEnter); break;
+            case "analysis": renderAnalysis(body, staggerEnter); break;
             default: renderHome(body, staggerEnter); break;
         }
 
@@ -223,6 +240,12 @@ public final class MainActivity extends Activity {
     }
 
     private void toolbar(LinearLayout body, String title, String badgeText, String action, Runnable callback) {
+        toolbar(body, title, badgeText, null, null, action, callback);
+    }
+
+    private void toolbar(LinearLayout body, String title, String badgeText,
+                         String secondaryAction, Runnable secondaryCallback,
+                         String action, Runnable callback) {
         LinearLayout bar = Ui.row(this);
         bar.setPadding(0, dp(2), 0, dp(2));
         if (!page.equals("home")) {
@@ -246,6 +269,12 @@ public final class MainActivity extends Activity {
             titleGroup.addView(countChip, chipParams);
         }
         bar.addView(titleGroup, weighted());
+        if (secondaryAction != null && secondaryCallback != null) {
+            TextView sec = Ui.pillButton(this, secondaryAction, Ui.soft(this), Ui.accentText(this), Color.TRANSPARENT, secondaryCallback);
+            LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-2, -2);
+            sp.setMarginEnd(dp(8));
+            bar.addView(sec, sp);
+        }
         if (action != null) {
             bar.addView(Ui.pillButton(this, action, Ui.paper(this), Ui.accentText(this), Ui.line(this), callback));
         }
@@ -254,7 +283,7 @@ public final class MainActivity extends Activity {
     }
 
     private void renderHome(LinearLayout body, boolean staggerEnter) {
-        toolbar(body, "随手账本", null, "设置", () -> navigate("settings"));
+        toolbar(body, "随手账本", null, "分析", () -> navigate("analysis"), "设置", () -> navigate("settings"));
         long start = month.atDay(1).atStartOfDay(ZONE).toInstant().toEpochMilli();
         long end = month.plusMonths(1).atDay(1).atStartOfDay(ZONE).toInstant().toEpochMilli();
         List<Ledger.Entry> records = ledger.entries(Ledger.SAVED, start, end);
@@ -440,6 +469,395 @@ public final class MainActivity extends Activity {
         return block;
     }
 
+    private void renderAnalysis(LinearLayout body, boolean staggerEnter) {
+        toolbar(body, "消费分析", null, null, null);
+
+        // Segmented toggle: Monthly vs Weekly
+        LinearLayout switcher = Ui.row(this);
+        switcher.setBackground(Ui.outlinedBg(this, Ui.paper(this), Ui.line(this), 1, 16));
+        switcher.setPadding(dp(4), dp(4), dp(4), dp(4));
+        switcher.addView(analysisModeTab("按月分析", !analysisWeekly, () -> {
+            if (analysisWeekly) {
+                analysisWeekly = false;
+                render(0, true);
+            }
+        }), weighted());
+        switcher.addView(analysisModeTab("按周分析", analysisWeekly, () -> {
+            if (!analysisWeekly) {
+                analysisWeekly = true;
+                render(0, true);
+            }
+        }), weighted());
+        body.addView(switcher);
+        space(body, 14);
+
+        LocalDate today = LocalDate.now(ZONE);
+        LocalDate startDate, endExclusive, prevStart, prevEnd;
+        String periodTitle;
+        boolean currentPeriod;
+        int avgDays;
+        if (analysisWeekly) {
+            startDate = analysisWeekStart;
+            endExclusive = startDate.plusDays(7);
+            prevStart = startDate.minusWeeks(1);
+            prevEnd = startDate;
+            LocalDate sunday = startDate.plusDays(6);
+            periodTitle = startDate.getMonthValue() + "/" + startDate.getDayOfMonth() + " - "
+                    + sunday.getMonthValue() + "/" + sunday.getDayOfMonth();
+            currentPeriod = !today.isBefore(startDate) && today.isBefore(endExclusive);
+            avgDays = currentPeriod ? Math.max(1, today.getDayOfWeek().getValue()) : 7;
+        } else {
+            startDate = month.atDay(1);
+            endExclusive = month.plusMonths(1).atDay(1);
+            prevStart = month.minusMonths(1).atDay(1);
+            prevEnd = startDate;
+            periodTitle = month.getYear() + " 年 " + month.getMonthValue() + " 月";
+            currentPeriod = month.equals(YearMonth.now(ZONE));
+            avgDays = currentPeriod ? Math.max(1, today.getDayOfMonth()) : month.lengthOfMonth();
+        }
+
+        long startMs = startDate.atStartOfDay(ZONE).toInstant().toEpochMilli();
+        long endMs = endExclusive.atStartOfDay(ZONE).toInstant().toEpochMilli();
+        long prevStartMs = prevStart.atStartOfDay(ZONE).toInstant().toEpochMilli();
+        long prevEndMs = prevEnd.atStartOfDay(ZONE).toInstant().toEpochMilli();
+
+        List<Ledger.Entry> records = ledger.entries(Ledger.SAVED, startMs, endMs);
+        List<Ledger.Entry> prevRecords = ledger.entries(Ledger.SAVED, prevStartMs, prevEndMs);
+
+        long total = 0, maxSingle = 0, prevTotal = 0;
+        long alipay = 0, wechat = 0, other = 0;
+        int alipayCount = 0, wechatCount = 0, otherCount = 0;
+        Map<String, long[]> catStats = new LinkedHashMap<>();
+
+        String[] bucketLabels;
+        long[] bucketValues;
+        if (analysisWeekly) {
+            bucketLabels = new String[]{"周一", "周二", "周三", "周四", "周五", "周六", "周日"};
+            bucketValues = new long[7];
+        } else {
+            int monthDays = month.lengthOfMonth();
+            int buckets = monthDays > 28 ? 5 : 4;
+            bucketLabels = new String[buckets];
+            bucketValues = new long[buckets];
+            bucketLabels[0] = "1-7日";
+            bucketLabels[1] = "8-14日";
+            bucketLabels[2] = "15-21日";
+            bucketLabels[3] = "22-28日";
+            if (buckets == 5) bucketLabels[4] = monthDays == 29 ? "29日" : "29-" + monthDays + "日";
+        }
+
+        for (Ledger.Entry e : prevRecords) {
+            if (e.cents != null) prevTotal += e.cents;
+        }
+        for (Ledger.Entry e : records) {
+            if (e.cents == null) continue;
+            long c = e.cents;
+            total += c;
+            if (c > maxSingle) maxSingle = c;
+            if (Payment.ALIPAY.equals(e.platform)) {
+                alipay += c;
+                alipayCount++;
+            } else if (Payment.WECHAT.equals(e.platform)) {
+                wechat += c;
+                wechatCount++;
+            } else {
+                other += c;
+                otherCount++;
+            }
+            String cat = e.category.isEmpty() ? "未分类" : e.category;
+            long[] stat = catStats.get(cat);
+            if (stat == null) {
+                stat = new long[2];
+                catStats.put(cat, stat);
+            }
+            stat[0] += c;
+            stat[1]++;
+
+            LocalDate entryDate = Instant.ofEpochMilli(e.time).atZone(ZONE).toLocalDate();
+            if (analysisWeekly) {
+                int idx = entryDate.getDayOfWeek().getValue() - 1;
+                if (idx >= 0 && idx < 7) bucketValues[idx] += c;
+            } else {
+                int idx = Math.min(bucketValues.length - 1, Math.max(0, (entryDate.getDayOfMonth() - 1) / 7));
+                bucketValues[idx] += c;
+            }
+        }
+
+        long dailyAvg = total == 0 ? 0 : Math.round((double) total / avgDays);
+
+        // Hero Summary Card
+        int heroText = Ui.onPrimary(this);
+        LinearLayout hero = Ui.column(this);
+        hero.setBackground(Ui.gradientBg(this, Ui.greenLight(this), Ui.greenDark(this),
+                Ui.isDark(this) ? 0x2effffff : 0x26ffffff, 24));
+        hero.setElevation(Ui.dpF(this, 8f));
+        hero.setPadding(dp(20), dp(18), dp(20), dp(20));
+
+        LinearLayout navBar = Ui.row(this);
+        LinearLayout periodPill = Ui.row(this);
+        periodPill.setBackground(Ui.bg(this, 0x22ffffff, 16));
+        periodPill.setPadding(dp(4), dp(2), dp(4), dp(2));
+        periodPill.addView(periodStepButton("‹", analysisWeekly ? "上一周" : "上个月", -1));
+        TextView periodText = Ui.text(this, periodTitle, 13, heroText, true);
+        periodText.setPadding(dp(6), 0, dp(6), 0);
+        periodPill.addView(periodText);
+        periodPill.addView(periodStepButton("›", analysisWeekly ? "下一周" : "下个月", 1));
+        navBar.addView(periodPill);
+        navBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        navBar.addView(Ui.chip(this, deltaLabel(total, prevTotal, analysisWeekly), 0x22ffffff, 0xffe4f0e8));
+        hero.addView(navBar);
+
+        space(hero, 14);
+        String totalCaption = analysisWeekly
+                ? (currentPeriod ? "本周累计支出" : "当周累计支出")
+                : (currentPeriod ? "本月累计支出" : "当月累计支出");
+        hero.addView(Ui.text(this, totalCaption, 13, 0xffcbe2d5, false));
+        TextView totalText = Ui.monoText(this, Payment.format(total), 36, heroText, true);
+        totalText.setLetterSpacing(-0.025f);
+        totalText.setPadding(0, dp(2), 0, 0);
+        hero.addView(totalText);
+
+        space(hero, 14);
+        View heroDiv = new View(this);
+        heroDiv.setBackgroundColor(0x20ffffff);
+        hero.addView(heroDiv, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+        space(hero, 14);
+
+        LinearLayout metrics = Ui.row(this);
+        metrics.addView(heroMetric("日均支出", Payment.format(dailyAvg)), weighted());
+        metrics.addView(heroMetric("消费笔数", records.size() + " 笔"), weighted());
+        metrics.addView(heroMetric("单笔最高", Payment.format(maxSingle)), weighted());
+        hero.addView(metrics);
+        body.addView(hero);
+        if (staggerEnter) Ui.animateEnter(hero, 0, 12f);
+        space(body, 14);
+
+        // Trend Bar Chart Card
+        LinearLayout trendCard = card(16);
+        LinearLayout trendHead = Ui.row(this);
+        trendHead.addView(Ui.text(this, analysisWeekly ? "每日支出趋势" : "月内各周趋势", 16, Ui.ink(this), true), weighted());
+        long bucketAvg = total == 0 ? 0 : Math.round((double) total / (analysisWeekly ? avgDays : bucketValues.length));
+        trendHead.addView(Ui.text(this, total > 0 ? "虚线 · 均值 " + Payment.format(bucketAvg) : "暂无数据",
+                11.5f, Ui.mutedLight(this), false));
+        trendCard.addView(trendHead);
+        space(trendCard, 8);
+        TrendChartView chart = new TrendChartView(this, bucketLabels, bucketValues, bucketAvg);
+        trendCard.addView(chart, new LinearLayout.LayoutParams(-1, dp(178)));
+        chart.animateBars();
+        body.addView(trendCard);
+        if (staggerEnter) Ui.animateEnter(trendCard, 40, 12f);
+
+        if (total == 0) {
+            space(body, 14);
+            LinearLayout emptyCard = card(16);
+            TextView empty = Ui.text(this, analysisWeekly ? "这一周还没有已记入的支出" : "这个月还没有已记入的支出",
+                    14.5f, Ui.muted(this), false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, dp(20), 0, dp(20));
+            emptyCard.addView(empty);
+            body.addView(emptyCard);
+            return;
+        }
+
+        // Category Breakdown Card
+        space(body, 14);
+        LinearLayout catCard = card(16);
+        LinearLayout catHead = Ui.row(this);
+        catHead.addView(Ui.text(this, "消费分类占比", 16, Ui.ink(this), true), weighted());
+        catHead.addView(Ui.text(this, catStats.size() + " 个分类", 12, Ui.mutedLight(this), false));
+        catCard.addView(catHead);
+        space(catCard, 12);
+
+        List<Map.Entry<String, long[]>> sortedCats = new ArrayList<>(catStats.entrySet());
+        Collections.sort(sortedCats, (a, b) -> Long.compare(b.getValue()[0], a.getValue()[0]));
+        for (int i = 0; i < sortedCats.size(); i++) {
+            if (i > 0) space(catCard, 12);
+            Map.Entry<String, long[]> item = sortedCats.get(i);
+            String catName = item.getKey();
+            long catCents = item.getValue()[0];
+            long catCount = item.getValue()[1];
+            float ratio = (float) catCents / total;
+            int catColor = categoryColor(catName);
+
+            LinearLayout rowTop = Ui.row(this);
+            View dot = new View(this);
+            dot.setBackground(Ui.bg(this, catColor, 5));
+            LinearLayout.LayoutParams dpDot = new LinearLayout.LayoutParams(dp(9), dp(9));
+            dpDot.setMarginEnd(dp(8));
+            rowTop.addView(dot, dpDot);
+            rowTop.addView(Ui.text(this, catName, 14.5f, Ui.ink(this), true));
+            TextView countTxt = Ui.text(this, "  " + catCount + " 笔", 12, Ui.mutedLight(this), false);
+            rowTop.addView(countTxt, weighted());
+            rowTop.addView(Ui.monoText(this, Payment.format(catCents), 14.5f, Ui.ink(this), true));
+            TextView pctTxt = Ui.monoText(this, String.format(Locale.CHINA, "  %.1f%%", ratio * 100f),
+                    12, Ui.muted(this), false);
+            rowTop.addView(pctTxt);
+            catCard.addView(rowTop);
+            space(catCard, 6);
+            catCard.addView(progressStrip(ratio, catColor));
+        }
+        body.addView(catCard);
+        if (staggerEnter) Ui.animateEnter(catCard, 75, 12f);
+
+        // Payment Platform Breakdown Card
+        space(body, 14);
+        LinearLayout platCard = card(16);
+        platCard.addView(Ui.text(this, "支付方式分布", 16, Ui.ink(this), true));
+        space(platCard, 12);
+        String[] pNames = {Payment.ALIPAY, Payment.WECHAT, Payment.OTHER};
+        long[] pTotals = {alipay, wechat, other};
+        int[] pCounts = {alipayCount, wechatCount, otherCount};
+        boolean firstPlat = true;
+        for (int i = 0; i < pNames.length; i++) {
+            if (pTotals[i] <= 0) continue;
+            if (!firstPlat) space(platCard, 12);
+            firstPlat = false;
+            float ratio = (float) pTotals[i] / total;
+            LinearLayout pRow = Ui.row(this);
+            TextView badge = Ui.platformBadge(this, pNames[i], 28);
+            LinearLayout.LayoutParams bp = (LinearLayout.LayoutParams) badge.getLayoutParams();
+            bp.setMarginEnd(dp(10));
+            pRow.addView(badge);
+            pRow.addView(Ui.text(this, pNames[i], 14.5f, Ui.ink(this), true));
+            pRow.addView(Ui.text(this, "  " + pCounts[i] + " 笔", 12, Ui.mutedLight(this), false), weighted());
+            pRow.addView(Ui.monoText(this, Payment.format(pTotals[i]), 14.5f, Ui.ink(this), true));
+            pRow.addView(Ui.monoText(this, String.format(Locale.CHINA, "  %.1f%%", ratio * 100f),
+                    12, Ui.muted(this), false));
+            platCard.addView(pRow);
+            space(platCard, 6);
+            platCard.addView(progressStrip(ratio, Ui.platformAccent(this, pNames[i])));
+        }
+        body.addView(platCard);
+        if (staggerEnter) Ui.animateEnter(platCard, 110, 12f);
+
+        // Top 5 Largest Expenses Card
+        List<Ledger.Entry> topList = new ArrayList<>();
+        for (Ledger.Entry e : records) {
+            if (e.cents != null) topList.add(e);
+        }
+        Collections.sort(topList, (a, b) -> Long.compare(b.cents, a.cents));
+        int topCount = Math.min(5, topList.size());
+        if (topCount > 0) {
+            space(body, 14);
+            LinearLayout topCard = card(12);
+            LinearLayout topHead = Ui.row(this);
+            topHead.setPadding(dp(6), dp(4), dp(6), dp(8));
+            topHead.addView(Ui.text(this, "大额支出排行", 16, Ui.ink(this), true), weighted());
+            topHead.addView(Ui.text(this, "Top " + topCount, 12, Ui.mutedLight(this), true));
+            topCard.addView(topHead);
+            for (int i = 0; i < topCount; i++) {
+                if (i > 0) topCard.addView(Ui.divider(this));
+                Ledger.Entry entry = topList.get(i);
+                LinearLayout row = Ui.row(this);
+                row.setMinimumHeight(dp(58));
+                row.setPadding(dp(6), dp(8), dp(6), dp(8));
+                row.setBackground(Ui.ripple(this, Ui.bg(this, Color.TRANSPARENT, 12), 12));
+
+                TextView rank = Ui.monoText(this, String.valueOf(i + 1), 13,
+                        i == 0 ? Ui.onPrimary(this) : Ui.accentText(this), true);
+                rank.setGravity(Gravity.CENTER);
+                rank.setBackground(Ui.bg(this, i == 0 ? Ui.green(this) : Ui.soft(this), 10));
+                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(dp(26), dp(26));
+                rp.setMarginEnd(dp(10));
+                row.addView(rank, rp);
+
+                LinearLayout info = Ui.column(this);
+                String titleText = !entry.merchant.isEmpty() ? entry.merchant
+                        : !entry.category.isEmpty() ? entry.category + "支出" : entry.platform + "付款";
+                TextView name = Ui.text(this, titleText, 14.5f, Ui.ink(this), true);
+                name.setMaxLines(1);
+                name.setEllipsize(TextUtils.TruncateAt.END);
+                info.addView(name);
+                String sub = (entry.category.isEmpty() ? entry.platform : entry.category + " · " + entry.platform)
+                        + " · " + TIMESTAMP.format(Instant.ofEpochMilli(entry.time));
+                info.addView(Ui.text(this, sub, 11.5f, Ui.muted(this), false));
+                row.addView(info, weighted());
+
+                TextView amt = Ui.monoText(this, Payment.format(entry.cents), 15.5f, Ui.ink(this), true);
+                amt.setPadding(dp(8), 0, 0, 0);
+                row.addView(amt);
+
+                Ui.attachPressFeedback(row, 0.985f);
+                row.setOnClickListener(v -> edit(entry));
+                topCard.addView(row);
+            }
+            body.addView(topCard);
+            if (staggerEnter) Ui.animateEnter(topCard, 145, 12f);
+        }
+    }
+
+    private TextView analysisModeTab(String label, boolean active, Runnable onClick) {
+        TextView tab = Ui.text(this, label, 14, active ? Ui.onPrimary(this) : Ui.muted(this), true);
+        tab.setGravity(Gravity.CENTER);
+        tab.setMinHeight(dp(40));
+        tab.setBackground(Ui.bg(this, active ? Ui.green(this) : Color.TRANSPARENT, 12));
+        Ui.setupButtonBehavior(tab, onClick);
+        return tab;
+    }
+
+    private TextView periodStepButton(String label, String description, int change) {
+        TextView button = Ui.text(this, label, 20, Ui.onPrimary(this), true);
+        button.setGravity(Gravity.CENTER);
+        button.setMinWidth(dp(34));
+        button.setMinHeight(dp(34));
+        button.setBackground(Ui.ripple(this, Ui.bg(this, Color.TRANSPARENT, 14), 14));
+        button.setContentDescription(description);
+        Ui.setupButtonBehavior(button, () -> {
+            if (analysisWeekly) analysisWeekStart = analysisWeekStart.plusWeeks(change);
+            else month = month.plusMonths(change);
+            render(0, false);
+        });
+        return button;
+    }
+
+    private LinearLayout heroMetric(String label, String value) {
+        LinearLayout col = Ui.column(this);
+        col.addView(Ui.text(this, label, 11.5f, 0xffcbe2d5, false));
+        TextView val = Ui.monoText(this, value, 15, Ui.onPrimary(this), true);
+        val.setPadding(0, dp(3), 0, 0);
+        col.addView(val);
+        return col;
+    }
+
+    private String deltaLabel(long current, long previous, boolean weekly) {
+        String unit = weekly ? "上周" : "上月";
+        if (previous <= 0) return current > 0 ? unit + "无支出" : "持平";
+        double pct = (current - previous) * 100.0 / previous;
+        if (Math.abs(pct) < 0.05) return "较" + unit + " 持平";
+        if (Math.abs(pct) >= 100) return String.format(Locale.CHINA, "较%s %+.0f%%", unit, pct);
+        return String.format(Locale.CHINA, "较%s %+.1f%%", unit, pct);
+    }
+
+    private LinearLayout progressStrip(float ratio, int color) {
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(Ui.bg(this, Ui.soft(this), 4));
+        track.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(7)));
+        float filled = Math.max(0.03f, Math.min(1f, ratio));
+        View fill = new View(this);
+        fill.setBackground(Ui.bg(this, color, 4));
+        track.addView(fill, new LinearLayout.LayoutParams(0, -1, filled));
+        if (filled < 1f) {
+            track.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f - filled));
+        }
+        return track;
+    }
+
+    private int categoryColor(String cat) {
+        boolean dark = Ui.isDark(this);
+        switch (cat) {
+            case "餐饮": return dark ? 0xfff59e0b : 0xffd97706;
+            case "购物": return dark ? 0xff60a5fa : 0xff2563eb;
+            case "交通": return dark ? 0xff2dd4bf : 0xff0d9488;
+            case "日用": return dark ? 0xff86efac : 0xff16a34a;
+            case "娱乐": return dark ? 0xffc084fc : 0xff9333ea;
+            case "转账": return dark ? 0xff67c99e : 0xff275749;
+            case "缴费": return dark ? 0xff93c5fd : 0xff4f46e5;
+            case "医疗": return dark ? 0xfffb7185 : 0xffe11d48;
+            default: return dark ? 0xff9ba9a1 : 0xff64748b;
+        }
+    }
+
     private void renderPending(LinearLayout body, int state, boolean staggerEnter) {
         boolean pending = state == Ledger.PENDING;
         List<Ledger.Entry> entries = ledger.entries(state, Long.MIN_VALUE, Long.MAX_VALUE);
@@ -618,14 +1036,24 @@ public final class MainActivity extends Activity {
         Dialog dialog = createSheetDialog();
         LinearLayout box = dialogContainer();
 
-        LinearLayout header = Ui.row(this);
+        int initialPlatform = 2;
         if (row != null) {
-            TextView badge = Ui.platformBadge(this, row.platform, 28);
-            LinearLayout.LayoutParams bp = (LinearLayout.LayoutParams) badge.getLayoutParams();
-            bp.setMarginEnd(dp(10));
-            header.addView(badge);
+            for (int i = 0; i < PLATFORMS.length; i++) {
+                if (PLATFORMS[i].equals(row.platform)) {
+                    initialPlatform = i;
+                    break;
+                }
+            }
         }
-        header.addView(Ui.text(this, row == null ? "补记一笔" : row.platform, 18, Ui.ink(this), true), weighted());
+        final int[] selectedPlatform = {initialPlatform};
+
+        LinearLayout header = Ui.row(this);
+        TextView headerBadge = Ui.platformBadge(this, PLATFORMS[selectedPlatform[0]], 28);
+        LinearLayout.LayoutParams bp = (LinearLayout.LayoutParams) headerBadge.getLayoutParams();
+        bp.setMarginEnd(dp(10));
+        header.addView(headerBadge);
+        TextView headerTitle = Ui.text(this, row == null ? "补记一笔" : "编辑账单", 18, Ui.ink(this), true);
+        header.addView(headerTitle, weighted());
         box.addView(header);
         space(box, 14);
 
@@ -683,39 +1111,40 @@ public final class MainActivity extends Activity {
         space(box, 6);
         box.addView(categoryGrid(selectedCategory));
 
-        final int[] selectedPlatform = {2};
-        if (row == null) {
-            space(box, 12);
-            box.addView(Ui.text(this, "付款方式", 12.5f, Ui.muted(this), true));
-            space(box, 6);
-            LinearLayout platformRow = Ui.row(this);
-            TextView[] pills = new TextView[PLATFORMS.length];
-            Runnable refreshPills = () -> {
-                for (int i = 0; i < PLATFORMS.length; i++) {
-                    boolean active = i == selectedPlatform[0];
-                    pills[i].setTextColor(active ? Ui.onPrimary(this) : Ui.muted(this));
-                    pills[i].setBackground(Ui.outlinedBg(this,
-                            active ? Ui.green(this) : Ui.fieldBg(this),
-                            active ? Ui.green(this) : Ui.line(this), 1, 12));
-                }
-            };
+        space(box, 12);
+        box.addView(Ui.text(this, "付款方式", 12.5f, Ui.muted(this), true));
+        space(box, 6);
+        LinearLayout platformRow = Ui.row(this);
+        TextView[] pills = new TextView[PLATFORMS.length];
+        Runnable refreshPills = () -> {
+            String activePlatform = PLATFORMS[selectedPlatform[0]];
+            headerBadge.setText(Ui.platformGlyph(activePlatform));
+            headerBadge.setTextColor(Ui.platformAccent(this, activePlatform));
+            headerBadge.setBackground(Ui.bg(this, Ui.platformSoft(this, activePlatform), 28 / 3));
             for (int i = 0; i < PLATFORMS.length; i++) {
-                final int idx = i;
-                TextView pill = Ui.text(this, PLATFORMS[i], 13.5f, Ui.muted(this), true);
-                pill.setGravity(Gravity.CENTER);
-                pill.setMinHeight(dp(40));
-                Ui.setupButtonBehavior(pill, () -> {
-                    selectedPlatform[0] = idx;
-                    refreshPills.run();
-                });
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
-                if (i < PLATFORMS.length - 1) lp.setMarginEnd(dp(8));
-                pills[i] = pill;
-                platformRow.addView(pill, lp);
+                boolean active = i == selectedPlatform[0];
+                pills[i].setTextColor(active ? Ui.onPrimary(this) : Ui.muted(this));
+                pills[i].setBackground(Ui.outlinedBg(this,
+                        active ? Ui.green(this) : Ui.fieldBg(this),
+                        active ? Ui.green(this) : Ui.line(this), 1, 12));
             }
-            refreshPills.run();
-            box.addView(platformRow);
+        };
+        for (int i = 0; i < PLATFORMS.length; i++) {
+            final int idx = i;
+            TextView pill = Ui.text(this, PLATFORMS[i], 13.5f, Ui.muted(this), true);
+            pill.setGravity(Gravity.CENTER);
+            pill.setMinHeight(dp(40));
+            Ui.setupButtonBehavior(pill, () -> {
+                selectedPlatform[0] = idx;
+                refreshPills.run();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+            if (i < PLATFORMS.length - 1) lp.setMarginEnd(dp(8));
+            pills[i] = pill;
+            platformRow.addView(pill, lp);
         }
+        refreshPills.run();
+        box.addView(platformRow);
 
         space(box, 18);
         box.addView(Ui.divider(this));
@@ -747,12 +1176,13 @@ public final class MainActivity extends Activity {
             if (category.isEmpty() && !description.isEmpty()) {
                 category = Payment.inferCategory(description, "");
             }
+            String chosenPlatform = PLATFORMS[selectedPlatform[0]];
             if (row == null) {
-                ledger.receive(new Payment(PLATFORMS[selectedPlatform[0]], cents, description, category, "",
+                ledger.receive(new Payment(chosenPlatform, cents, description, category, "",
                         System.currentTimeMillis(), Payment.MANUAL, ""));
                 month = YearMonth.now(ZONE);
                 ledger.changed();
-            } else if (ledger.decide(row.id, Ledger.SAVED, cents, description, category)) {
+            } else if (ledger.decide(row.id, Ledger.SAVED, cents, description, category, chosenPlatform)) {
                 PaymentPrompts.cancel(this, row.id);
                 if (row.state != Ledger.SAVED) PaymentPrompts.showFeedback(this, Ledger.SAVED, cents, false);
             }
@@ -763,7 +1193,10 @@ public final class MainActivity extends Activity {
         actions.addView(confirmBtn, cp);
         box.addView(actions);
 
-        dialog.setContentView(box);
+        ScrollView sheetScroll = new ScrollView(this);
+        sheetScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        sheetScroll.addView(box);
+        dialog.setContentView(sheetScroll);
         showAnimatedDialog(dialog, box);
         amount.requestFocus();
         if (dialog.getWindow() != null) {

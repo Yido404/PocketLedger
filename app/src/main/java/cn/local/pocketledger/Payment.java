@@ -38,23 +38,28 @@ final class Payment {
             + "|已付款|已支付|已扣款|已扣费|完成支付|成功支付|成功付款|免密(?:支付|扣款|扣费)|自动(?:扣款|扣费)|[微]信支付凭证|支付宝付款凭证|支出提醒|付款提醒|扣款通知|消费提醒|动账通知"
             + "|(?:支出|消费|付款|支付|扣款|扣费)(?:了)?\\s*(?:[¥￥]\\s*" + NUMBER + "|" + NUMBER + "\\s*元)");
     private static final Pattern EXCLUDE = Pattern.compile(
-            "退款|已撤销|已关闭|撤销成功|付款失败|支付失败|扣款失败|未支付|待付款|待支付|待确认收款|提现|充值成功|转入成功|到账通知|收款成功|收款到账|成功收款|已收款|收钱到账|收入金额|向你转账|给你转账|发来一个红包|付款码已开启|验证码|账单已出|还款提醒|额度提升|领红包|抽奖|优惠券|立减金|消费券|代金券|体验金|待领取");
+            "退款|已撤销|已关闭|撤销成功|付款失败|支付失败|扣款失败|未支付|待付款|待支付|待你确认收款|请你确认收款|点击收款|提现|充值成功|转入成功|到账通知|收款成功|收款到账|成功收款|已收款|收钱到账|收入金额|向你转账|给你转账|发来一个红包|付款码已开启|验证码|账单已出|还款提醒|额度提升|领红包|抽奖|优惠券|立减金|消费券|代金券|体验金|待领取");
     private static final Pattern ORDER = Pattern.compile(
             "(?:支付宝交易号|微信支付单号|微信支付订单号|微信支付交易号|交易单号|交易订单号|交易号)[：:\\s]*([0-9]{15,40})(?![0-9])");
     private static final Pattern MERCHANT = Pattern.compile(
             "(?:商户名称|商户全称|商家名称|收款方|收款人|收款商户|交易对方|对方名称|商品说明|商品名称|付款给|转账给)[：:\\s]*([^\\r\\n]{1,45})");
+    private static final Pattern TRANSFER_RECIPIENT = Pattern.compile(
+            "(?:待|等待)([^\\r\\n]{1,35}?)确认收款|已存入([^\\r\\n]{1,35}?)的?零钱");
     private static final Pattern PAYEE_PHRASE = Pattern.compile(
             "(?:(?:向|给)([^，,。！？!\\r\\n¥0-9]{1,30}?)(?:成功)?(?:付款|支付|转账|发(?:了)?红包)|"
                     + "在([^，,。！？!\\r\\n¥0-9]{1,30}?)(?:成功)?(?:消费|付款|支付|下单))");
     private static final Pattern TRAILING_MONEY = Pattern.compile(
-            "(?:\\s*[¥￥]?\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?\\s*元?)+$");
+            "(?:\\s*(?:[¥￥]\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?\\s*元?|[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?\\s*元)|\\s+[0-9]+(?:,[0-9]{3})*\\.[0-9]{2})+$");
     private static final Pattern NOISE_LINE = Pattern.compile(
             "^(?:支付宝|微信|微信支付|微信支付凭证|支付宝付款凭证|付款凭证|支付凭证|"
                     + "(?:支付宝|微信)?(?:" + COMPLETED + ")[!！。]?|"
-                    + "完成|查看账单|账单详情|订单详情|交易详情|返回(?:商家|商户|小程序|应用)(?:页面)?|"
+                    + "完成|返回|返回上一页|关闭页面|向上导航|查看账单|账单详情|订单详情|交易详情|查看详情|返回(?:商家|商户|小程序|应用)(?:页面)?|"
                     + "付款方式|交易方式|支付方式|扣款方式|收款方|收款人|商户名称|商户全称|商家名称|交易对方|商品|商品说明|当前状态|支付时间|付款时间|交易时间|交易单号|商户单号|"
-                    + "零钱|零钱通|余额|余额宝|花呗|借呗|亲属卡|亲情卡|信用卡|储蓄卡|先用后付|免密支付|自动扣款|组合支付|"
-                    + "优惠|立减|随机立减|支付有礼|摇优惠|领积分|积分|蚂蚁积分|金币|红包|满减|代金券|优惠券|商家服务|联系商家|对订单有疑惑|投诉|全部|更多|关闭|确定|取消)$");
+                    + "零钱|零钱通|余额|余额宝|花呗|借呗|亲属卡|亲情卡|信用卡|储蓄卡|先用后付|免密支付|自动扣款|组合支付|小荷包|"
+                    + "优惠|立减|随机立减|支付有礼|摇优惠|领积分|积分|蚂蚁积分|蚂蚁森林|蚂蚁庄园|笔笔攒|消费金|金币|红包|满减|代金券|优惠券|"
+                    + "商家服务|联系商家|对订单有疑惑|投诉|全部|更多|关闭|确定|取消|分享|客服|帮助|搜索|扫一扫|付钱|收钱|收付款|付款码|账单|明细|去看看|去领取|去评价|评价|立即评价|立即查看|立即领取|免费领|推荐|广告|开发票|电子发票|摇一摇|笔笔返|返红包|领红包|支付宝会员|会员积分|安全保障|已扣款)$");
+    private static final Pattern ACCESSIBILITY_CHROME = Pattern.compile(
+            ".*(?:按钮|图标|图片|头像|开关|提示|链接|弹窗|背景图)$|^(?:已|共|立)?(?:优惠|省|减免).*|^使用.*(?:付款|支付).*|^本次(?:支付|消费|付款).*|^由支付宝.*");
     private static final Pattern BANK_CARD_LINE = Pattern.compile(
             ".*(?:银行|信用社|农商行)(?:储蓄卡|信用卡|借记卡)?(?:\\(\\d{4}\\)|（\\d{4}）|\\d{4})?.*");
     private static final Pattern AMOUNT_ONLY_LINE = Pattern.compile(
@@ -80,7 +85,7 @@ final class Payment {
             "wallet|payui|payresult|paymentresult|payactivity|cashier|transfer|remittance|luckymoney|payee|qrcodepay|paysuccess|uipagefragmentactivity|offlinecoinpurse|collect|h5activity|nebulamultiactivity|appbrandui|mmwebviewui");
 
     private static final Pattern CAT_TRANSFER = Pattern.compile(
-            "转账|红包|群收款|AA收款|亲属卡|亲情卡|二维码收款|转给");
+            "转账|红包|群收款|AA收款|亲属卡|亲情卡|二维码收款|转给|确认收款|已存入.{1,20}零钱");
     private static final Pattern CAT_FOOD = Pattern.compile(
             "美团|饿了么|外卖|餐|饭|面馆|拉面|米粉|米线|螺蛳粉|饺子|混沌|馄饨|粥|烧烤|火锅|麻辣烫|炸鸡|汉堡|披萨|寿司|日料|烤肉|小吃|食堂|烘焙|面包|蛋糕|甜品|奶茶|茶饮|咖啡|瑞幸|星巴克|库迪|喜茶|奈雪|霸王茶姬|蜜雪|古茗|茶百道|一点点|沪上阿姨|麦当劳|肯德基|必胜客|汉堡王|塔斯汀|华莱士|海底捞|沙县|杨国福|张亮|绝味|周黑鸭|良品铺子|三只松鼠|水果|生鲜|菜场|买菜|叮咚|盒马|朴朴|酒楼|茶楼|早餐|午餐|晚餐|夜宵|饮品|零食");
     private static final Pattern CAT_TRANSPORT = Pattern.compile(
@@ -135,7 +140,12 @@ final class Payment {
     static boolean resultRoute(String name) {
         if (name == null) return false;
         String lower = name.toLowerCase(Locale.ROOT);
-        return lower.contains("payresult") || lower.contains("paymentresult") || lower.contains("paysuccess");
+        return lower.contains("payresult") || lower.contains("paymentresult")
+                || lower.contains("paysuccess") || lower.contains("remittanceresult");
+    }
+
+    static boolean wechatRemittanceCheckout(String name) {
+        return name != null && (name.contains("Remittance") || name.contains("LuckyMoney"));
     }
 
     static boolean alipayCashierRoute(String name) {
@@ -223,6 +233,12 @@ final class Payment {
     }
 
     static String detectMerchant(String all, int source) {
+        Matcher transfer = TRANSFER_RECIPIENT.matcher(all);
+        if (transfer.find()) {
+            String raw = transfer.group(1) != null ? transfer.group(1) : transfer.group(2);
+            String candidate = cleanMerchant(raw);
+            if (!candidate.isEmpty()) return candidate;
+        }
         Matcher labeled = MERCHANT.matcher(all);
         while (labeled.find()) {
             String candidate = cleanMerchant(labeled.group(1));
@@ -235,7 +251,22 @@ final class Payment {
             if (!candidate.isEmpty()) return candidate;
         }
         if (source == SCREEN || source == CHECKOUT || source == RECEIPT) {
-            for (String rawLine : all.split("\\r?\\n")) {
+            String[] lines = all.split("\\r?\\n");
+            int headingIdx = -1;
+            for (int i = 0; i < lines.length; i++) {
+                if (Pattern.compile(COMPLETED).matcher(normalize(lines[i])).find()) {
+                    headingIdx = i;
+                    break;
+                }
+            }
+            // Prefer standalone merchant lines appearing after the completion heading so top-bar chrome is never picked.
+            if (headingIdx >= 0) {
+                for (int i = headingIdx + 1; i < lines.length; i++) {
+                    String candidate = cleanMerchant(lines[i]);
+                    if (candidate.length() >= 2 && candidate.length() <= 32) return candidate;
+                }
+            }
+            for (String rawLine : lines) {
                 String candidate = cleanMerchant(rawLine);
                 if (candidate.length() >= 2 && candidate.length() <= 32) {
                     return candidate;
@@ -253,6 +284,7 @@ final class Payment {
         if (value.isEmpty() || value.length() > 40) return "";
         if (!HAS_LETTER_OR_HAN.matcher(value).find()) return "";
         if (NOISE_LINE.matcher(value).matches()) return "";
+        if (ACCESSIBILITY_CHROME.matcher(value).matches()) return "";
         if (AMOUNT_ONLY_LINE.matcher(value).matches()) return "";
         if (DATE_ONLY_LINE.matcher(value).matches()) return "";
         if (BANK_CARD_LINE.matcher(value).matches()) return "";
